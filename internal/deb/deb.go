@@ -126,7 +126,9 @@ func BuildWith(r *catalog.Recipe, version, stage, out string, depends []string) 
 		return "", err
 	}
 	deb := filepath.Join(out, fmt.Sprintf("%s_%s_%s.deb", r.Package(), version, ArchOf(r)))
-	cmd := exec.Command("dpkg-deb", "--root-owner-group", "--build", stage, deb)
+	// zstd: these packages only travel to the local repository, and xz took
+	// seconds per package where zstd takes milliseconds.
+	cmd := exec.Command("dpkg-deb", "--root-owner-group", "-Zzstd", "--build", stage, deb)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		return "", fmt.Errorf("dpkg-deb: %s", strings.TrimSpace(string(b)))
 	}

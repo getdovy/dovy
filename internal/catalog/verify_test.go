@@ -40,6 +40,13 @@ func TestUpdateAndVerify(t *testing.T) {
 		t.Fatalf("fixture recipes fail checks: %v", err)
 	}
 
+	// The same release again: nothing fetched, the catalog left as it is.
+	before, _ := os.Stat(dir)
+	c, err = Update(dir, v1, signers)
+	if after, _ := os.Stat(dir); err != nil || c.Tag != "catalog-2026.01.10.1" || len(c.Added) > 0 || !os.SameFile(before, after) {
+		t.Errorf("same release: %+v %v, kept: %v", c, err, os.SameFile(before, after))
+	}
+
 	c, err = Update(dir, v2, signers)
 	if err != nil {
 		t.Fatal(err)
