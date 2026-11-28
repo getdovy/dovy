@@ -33,9 +33,11 @@ const (
 )
 
 type UI struct {
-	Out   io.Writer
-	Color bool
-	Width int
+	Out    io.Writer
+	Color  bool
+	Width  int
+	Wrap   bool // on a terminal: long text continues under its column; logs keep whole lines
+	Height int  // the terminal's rows; 0 when not a terminal
 }
 
 func New(f *os.File) *UI {
@@ -44,6 +46,10 @@ func New(f *os.File) *UI {
 		Out:   f,
 		Color: tty && os.Getenv("NO_COLOR") == "" && os.Getenv("TERM") != "dumb",
 		Width: min(columns(f), maxWidth),
+		Wrap:  tty && os.Getenv("TERM") != "dumb",
+	}
+	if u.Wrap {
+		u.Height = lines(f)
 	}
 	u.Out = guarded{f}
 	if tty && os.Getenv("TERM") != "dumb" && f == os.Stdout { // the live line is drawn there
@@ -72,6 +78,18 @@ func columns(f *os.File) int {
 	return 80
 }
 
+func lines(f *os.File) int {
+	if n, err := strconv.Atoi(os.Getenv("LINES")); err == nil && n > 0 {
+		return n
+	}
+	var ws struct{ Row, Col, X, Y uint16 }
+	_, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TIOCGWINSZ, uintptr(unsafe.Pointer(&ws)))
+	if e == 0 {
+		return int(ws.Row)
+	}
+	return 0
+}
+
 func (u *UI) Paint(code, s string) string {
 	if !u.Color || code == "" || s == "" {
 		return s
@@ -98,15 +116,51 @@ func (u *UI) Rule(color, title string) {
 	u.line(u.Paint(Dim, strings.Repeat("-", max(l, 0))) + u.Paint(color, u.Paint(Bold, t)) + u.Paint(Dim, strings.Repeat("-", r)))
 }
 
-func (u *UI) Say(color, verb, text string) {
-	u.line(indent + u.Paint(color, pad(verb, label)) + " " + text)
+// fit splits text into lines for the room left after a prefix of n columns:
+// on a terminal only, at spaces; a word longer than the room stays whole.
+func (u *UI) fit(n int, text string) []string {
+	room := u.Width - n
+	if !u.Wrap || room < 20 || width(text) <= room {
+		return []string{text}
+	}
+	var lines []string
+	line := ""
+	for _, w := range strings.Fields(text) {
+		switch {
+		case line == "":
+			line = w
+		case width(line)+1+width(w) > room:
+			lines, line = append(lines, line), w
+		default:
+			line += " " + w
+		}
+	}
+	return append(lines, line)
 }
 
-func (u *UI) Under(text string) { u.line(indent + pad("", label) + " " + text) }
+// column prints text after head (the first line's prefix), its other lines
+// under its first character.
+func (u *UI) column(head string, n int, text string) {
+	for i, l := range u.fit(n, text) {
+		if i == 0 {
+			u.line(head + l)
+		} else {
+			u.line(strings.Repeat(" ", n) + l)
+		}
+	}
+}
+
+func (u *UI) Say(color, verb, text string) {
+	u.column(indent+u.Paint(color, pad(verb, label))+" ", len(indent)+max(label, width(verb))+1, text)
+}
+
+func (u *UI) Under(text string) { u.column(indent+pad("", label)+" ", len(indent)+label+1, text) }
 
 func (u *UI) Raw(s string) { u.line(sub + u.Paint(Dim, s)) }
 
-func (u *UI) KV(k, v string) { u.line(indent + u.Paint(Dim, pad(k, label)) + " " + v) }
+func (u *UI) KV(k, v string) {
+	u.column(indent+u.Paint(Dim, pad(k, label))+" ", len(indent)+max(label, width(k))+1, v)
+}
 
 // Grace delays the error block: after Ctrl-C a dying tool returns an error, but
 // dovy's own handler prints "Cancelled" within this time. Zero in tests.
