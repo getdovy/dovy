@@ -44,7 +44,8 @@ Commands:
   remove <recipe>...   plan, confirm, remove
   update               fetch and verify the catalog; changes nothing
   upgrade              one plan for everything
-  list [filter]        the catalog; filter: --installed, --updates, --orphaned
+  list [filter]        installed recipes; --all the whole catalog, --updates,
+                       --orphaned
   search <word>        search names and descriptions
   show <recipe>        details; --recipe prints the recipe, --diff the changes
   check                report problems; changes nothing
@@ -65,7 +66,7 @@ var commands = map[string]command{
 	"remove":  {"remove <recipe>...", recipes},
 	"update":  {"update", none},
 	"upgrade": {"upgrade", none},
-	"list":    {"list [--installed | --updates | --orphaned]", list},
+	"list":    {"list [--all | --updates | --orphaned]", list},
 	"search":  {"search <word>", search},
 	"show":    {"show <recipe> [--recipe | --diff]", show},
 	"check":   {"check", none},
@@ -120,7 +121,7 @@ func list(args []string) string {
 		return ""
 	case len(args) > 1:
 		return "takes one filter at most"
-	case args[0] == "--installed" || args[0] == "--updates" || args[0] == "--orphaned":
+	case args[0] == "--all" || args[0] == "--installed" || args[0] == "--updates" || args[0] == "--orphaned":
 		return ""
 	}
 	return "unknown filter " + args[0]
@@ -129,7 +130,7 @@ func list(args []string) string {
 func search(args []string) string {
 	switch {
 	case len(args) == 0:
-		return "needs a word; dovy list shows everything"
+		return "needs a word; dovy list --all shows everything"
 	case len(args) > 1:
 		return "takes one word"
 	case strings.HasPrefix(args[0], "-"):

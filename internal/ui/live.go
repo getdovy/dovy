@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -118,20 +117,8 @@ func (l *Live) Stop() {
 	}
 }
 
-func (l *Live) Elapsed() string {
-	s := int(time.Since(l.start).Seconds())
-	if s < 60 {
-		return fmt.Sprintf("%ds", s)
-	}
-	return fmt.Sprintf("%dm %02ds", s/60, s%60)
-}
-
-func (l *Live) Rate(n int64) string {
-	if d := time.Since(l.start).Seconds(); d >= 0.5 && n > 0 {
-		return Bytes(int64(float64(n)/d)) + "/s"
-	}
-	return ""
-}
+// Since is how long the line has been up.
+func (l *Live) Since() time.Duration { return time.Since(l.start) }
 
 func (t *terminal) draw() {
 	l := t.cur

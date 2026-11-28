@@ -42,8 +42,8 @@ func TestRun(t *testing.T) {
 		{"clean now", 1000, exitUsage, "takes no arguments"},
 		{"update now", 1000, exitUsage, "takes no arguments"},
 		{"list --installed --updates", 1000, exitUsage, "one filter at most"},
-		{"list --all", 1000, exitUsage, "unknown filter --all"},
-		{"search", 1000, exitUsage, "dovy list shows everything"},
+		{"list --everything", 1000, exitUsage, "unknown filter --everything"},
+		{"search", 1000, exitUsage, "dovy list --all shows everything"},
 		{"search nvidia --installed", 1000, exitUsage, "takes one word"},
 		{"search --installed", 1000, exitUsage, "takes no options"},
 		{"show", 1000, exitUsage, "needs one recipe"},
@@ -102,7 +102,8 @@ func TestCommands(t *testing.T) {
 		code int
 		want []string
 	}{
-		{"list", exitOK, []string{"Catalog (4)", "firefox", "packages.mozilla.org repository", "update 1.0.0.85", "orphaned"}},
+		{"list --all", exitOK, []string{"Catalog (4)", "firefox", "packages.mozilla.org repository", "update 1.0.0.85", "orphaned"}},
+		{"list", exitOK, []string{"Installed (2)", "update 1.0.0.85", "Updates: dovy upgrade", "dovy list --all"}},
 		{"list --updates", exitOK, []string{"Updates (1)", "steam", "Apply: dovy upgrade"}},
 		{"list --orphaned", exitOK, []string{"Orphaned (1)", "yad", "dropped from the catalog"}},
 		{"list --installed", exitOK, []string{"Installed (2)"}},

@@ -80,7 +80,7 @@ func TestReinstallPlan(t *testing.T) {
 	if s, k := tx.check(); len(s) != 0 || k != "" {
 		t.Errorf("surprises in a reinstall: %v %q", s, k)
 	}
-	secs, _, _ := tx.sections(nil, nil)
+	secs, _, _ := tx.sections(nil, nil, 0)
 	if len(secs) != 1 || len(secs[0].Rows) != 1 || secs[0].Rows[0].Note != "reinstall" {
 		t.Errorf("plan: %+v", secs)
 	}

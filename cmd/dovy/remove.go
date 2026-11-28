@@ -136,7 +136,7 @@ func (a *app) remove(names []string) int {
 	if code != exitOK {
 		return code
 	}
-	fmt.Fprintln(a.out.Out, a.out.Paint(ui.Green, "Catalog signature verified."))
+	a.verified("")
 	go manualPkgs() // ready by the time the plan needs it
 	defer a.planning()()
 	inst, err := dpkgInstalled()
@@ -155,14 +155,14 @@ func (a *app) remove(names []string) int {
 	for _, n := range names {
 		p, ok := byRecipe[n]
 		if !ok {
-			a.errs.Fail(n+" is not installed", "unchanged", "dovy list --installed", "")
+			a.errs.Fail(n+" is not installed", "unchanged", "dovy list", "")
 			return exitFailed
 		}
 		if r := rs[n]; r != nil && r.Repo != nil && !r.Repo.Pinned() {
 			// NVIDIA: nothing comes back; nouveau takes over (ADR 0017).
 			t.removing[p] = "purged"
 			t.request = append(t.request, p+"-")
-			t.leftover = "Without NVIDIA's driver the machine uses nouveau after a reboot. Debian's driver, if wanted: sudo apt install nvidia-driver"
+			t.notices = append(t.notices, ui.Pair{Item: "graphics", Reason: "without NVIDIA's driver the machine uses nouveau after a reboot; Debian's driver, if wanted: sudo apt install nvidia-driver"})
 			t.system = append(t.system, ui.Pair{Item: "graphics driver", Reason: "nouveau after a reboot; Debian's driver is not restored"})
 			continue
 		}
@@ -265,7 +265,7 @@ func (a *app) remove(names []string) int {
 		}
 	}
 	if len(notes) > 0 {
-		t.leftover = "Per-user steps done for " + strings.Join(notes, ", ") + " are not undone; they do nothing now."
+		t.notices = append(t.notices, ui.Pair{Item: "per-user steps", Reason: "those done for " + strings.Join(notes, ", ") + " are not undone; they do nothing now"})
 	}
 	code = a.run(t)
 	if code == exitOK {
@@ -312,7 +312,7 @@ func (t *txn) restore(p string, i pkgInfo) {
 	}
 }
 
-func sortedKeys(m map[string]string) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	var k []string
 	for x := range m {
 		k = append(k, x)

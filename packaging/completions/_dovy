@@ -11,7 +11,7 @@ if (( CURRENT == 2 )); then
 		'remove:plan, confirm, remove'
 		'update:fetch and verify the catalog'
 		'upgrade:one plan for everything'
-		'list:the catalog'
+		'list:installed recipes, or --all the catalog'
 		'search:search names and descriptions'
 		'show:details of a recipe'
 		'check:report problems'

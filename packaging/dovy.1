@@ -56,9 +56,11 @@ One plan for everything: the catalog, then
 itself if a newer version is out, alone, after which the new version plans
 the rest: recipes with new versions, and Debian's own upgrade.
 .TP
-.BR list " [" \-\-installed " | " \-\-updates " | " \-\-orphaned ]
-The recipes in the catalog, or only those installed, with an update, or no
-longer in the catalog.
+.BR list " [" \-\-all " | " \-\-updates " | " \-\-orphaned ]
+The recipes installed, with their status; or the whole catalog, only those
+with an update, or those no longer in the catalog.
+.B \-\-installed
+is the plain list's former name, still accepted.
 .TP
 .BI search " word"
 Recipes whose name or description contains the word.

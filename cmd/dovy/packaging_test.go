@@ -27,7 +27,7 @@ func TestPackagingNamesEveryCommand(t *testing.T) {
 		}
 	}
 	man, _ := os.ReadFile("../../packaging/dovy.1")
-	for _, opt := range []string{`\-\-help`, `\-\-version`, `\-\-installed`, `\-\-updates`, `\-\-orphaned`, `\-\-recipe`, `\-\-diff`} {
+	for _, opt := range []string{`\-\-help`, `\-\-version`, `\-\-all`, `\-\-installed`, `\-\-updates`, `\-\-orphaned`, `\-\-recipe`, `\-\-diff`} {
 		if !strings.Contains(string(man), opt) {
 			t.Errorf("dovy.1 does not name %s", strings.ReplaceAll(opt, `\`, ""))
 		}

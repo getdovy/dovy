@@ -48,7 +48,7 @@ After that, dovy updates itself with `dovy upgrade`.
 
 ```sh
 dovy update                 # fetch and verify the catalog
-dovy list                   # what the catalog offers
+dovy list                   # what is installed; --all: the whole catalog
 dovy search browser         # by name and description
 dovy show firefox           # details of one recipe
 dovy install firefox        # plan, confirm, install
@@ -63,8 +63,8 @@ dovy remove firefox         # plan, confirm, remove
 | `remove <recipe>...` | plan, confirm, remove; Debian packages a recipe replaced come back |
 | `update` | fetch the newest trusted catalog release; changes nothing |
 | `upgrade` | dovy first if it is outdated, then installed recipes and Debian's own upgrade, in one plan |
-| `list [--installed \| --updates \| --orphaned]` | the catalog, or part of it |
-| `search <word>` | recipes by name and description |
+| `list [--all \| --updates \| --orphaned]` | installed recipes, or the whole catalog, those with an update, those no longer in it |
+| `search <word>` | recipes by name and description, name matches first |
 | `show <recipe> [--recipe \| --diff]` | details, the recipe itself, or what changed since install |
 | `check` | report problems; changes nothing |
 | `clean` | delete dovy's downloads and builds in `~/.cache/dovy`; they come back when needed |
@@ -90,7 +90,7 @@ dovy remove firefox         # plan, confirm, remove
 Remove the recipes first, then dovy:
 
 ```sh
-dovy list --installed
+dovy list
 dovy remove <recipe>...
 sudo apt purge dovy
 ```

@@ -70,7 +70,7 @@ func (a *app) install(args []string) int {
 	if code != exitOK {
 		return code
 	}
-	fmt.Fprintln(a.out.Out, a.out.Paint(ui.Green, "Catalog signature verified."))
+	a.verified("")
 	go manualPkgs() // ready by the time the plan needs it
 	defer a.planning()()
 	order, missing := resolve(rs, names)
@@ -224,31 +224,43 @@ func (a *app) install(args []string) int {
 	}
 	// Repacked packages are downloaded and repacked now, then planned as
 	// themselves (ADR 0014).
+	var vendor []*catalog.Recipe
 	for _, r := range order {
-		if r.Repo == nil || !r.Repo.Repack || !contains(t.names, r.Name) || t.fromRepo[r.Name] {
-			continue
+		if r.Repo != nil && r.Repo.Repack && contains(t.names, r.Name) && !t.fromRepo[r.Name] {
+			vendor = append(vendor, r)
 		}
+	}
+	if len(vendor) > 0 {
 		cache, err := build.CacheDir()
 		if err != nil {
 			a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
 			return exitFailed
 		}
-		a.at("fetching " + r.Name)
-		d, v, refusal, err := t.repacked(r, cache)
+		a.at("reading vendor repositories")
+		offers, err := t.offers(vendor)
 		if err != nil {
 			a.errs.Fail(err.Error(), "unchanged", "check the network, then: "+retry, "")
 			return exitFailed
 		}
-		if refusal[0] != "" {
-			a.errs.Refuse(r.Name, refusal[0], refusal[1])
-			return exitRefused
+		for _, r := range vendor {
+			o := offers[r.Name]
+			if o.Refusal[0] != "" {
+				a.errs.Refuse(r.Name, o.Refusal[0], o.Refusal[1])
+				return exitRefused
+			}
+			a.at("repacking " + r.Name)
+			d, err := t.repack(r, o, cache)
+			if err != nil {
+				a.errs.Fail(err.Error(), "unchanged", "check the network, then: "+retry, "")
+				return exitFailed
+			}
+			if t.prebuilt == nil {
+				t.prebuilt = map[string]string{}
+			}
+			t.prebuilt[r.Name] = d
+			t.versions[r.Package()] = t.dovyVersion(r, o)
+			t.system = append(t.system, ui.Pair{Item: capability.Host(r.Repo.URI) + ", repacked", Reason: r.Name})
 		}
-		if t.prebuilt == nil {
-			t.prebuilt = map[string]string{}
-		}
-		t.prebuilt[r.Name] = d
-		t.versions[r.Package()] = v
-		t.system = append(t.system, ui.Pair{Item: capability.Host(r.Repo.URI) + ", repacked", Reason: r.Name})
 	}
 	for q, who := range users {
 		refusal, err := t.repository(q, repoPackages(q, rs, using), nil, strings.Join(who, ", "), sim)
@@ -529,9 +541,9 @@ func (a *app) aptLine(versions map[string]string, warnings *[]string) func(strin
 	return func(l string) {
 		if s, ok := apt.ParseStatus(l); ok {
 			if s.Percent >= 0 && s.Download == a.dl.Load() { // the live line's bar
-				a.pct.Store(int64(s.Percent))
+				a.pct.Store(int64(s.Percent * 100))
 			}
-			if s.Package != "" && !s.Download {
+			if s.Package != "" && s.Package != "dpkg-exec" && !s.Download { // apt's name for running dpkg
 				a.pkg.Store(&s.Package)
 			}
 			if s.Verb == "" {
@@ -550,28 +562,25 @@ func (a *app) aptLine(versions map[string]string, warnings *[]string) func(strin
 			return
 		}
 		if f, ok := apt.ParseFetch(l); ok {
-			switch f.Kind {
-			case "Get":
-				if name, _, _ := strings.Cut(f.Text, " "); f.Package {
-					a.pkg.Store(&name)
-				}
-				if f.Package {
-					size := f.Size
-					if n := apt.Bytes(f.Size); n >= 0 {
-						size = ui.Bytes(n)
-					}
-					say(ui.Green, "Fetched:", f.Text+" ["+size+"]")
-				} else {
-					say(ui.Green, "Updated:", f.Text)
-				}
-			case "Hit":
-				say(ui.Dim, "No Change:", f.Text)
-			case "Ign":
-				if !strings.HasPrefix(f.Text, "file:"+repo.Dir+" ") { // unsigned by design (ADR 0011)
-					say(ui.Dim, "Ignored:", f.Text)
-				}
-			case "Err":
+			// Only what changes is kept: a source refreshed, a package
+			// downloaded, an error. Unchanged sources and dovy's own
+			// repository show on the live line only.
+			if f.Package {
+				name, _, _ := strings.Cut(f.Text, " ")
+				a.pkg.Store(&name)
+			}
+			switch {
+			case f.Kind == "Err":
 				say(ui.Red, "Error:", f.Text)
+			case f.Kind != "Get" || f.Local:
+			case f.Package:
+				size := f.Size
+				if n := apt.Bytes(f.Size); n >= 0 {
+					size = ui.Bytes(n)
+				}
+				say(ui.Green, "Fetched:", f.Text+" ["+size+"]")
+			default:
+				say(ui.Green, "Updated:", f.Text)
 			}
 			return
 		}
@@ -589,33 +598,33 @@ func notInstalled(pkg string) bool {
 	return !strings.HasPrefix(string(out), "ii")
 }
 
-func (a *app) notices(rs []*catalog.Recipe, versions map[string]string) {
-	var reboot []string
+// userNotices: packages that need a reboot, and recipes' per-user steps.
+func userNotices(rs []*catalog.Recipe, versions map[string]string) []ui.Pair {
+	var out []ui.Pair
 	if b, err := os.ReadFile("/run/reboot-required.pkgs"); err == nil {
+		var reboot []string
 		for _, n := range strings.Fields(string(b)) {
 			if _, ok := versions[n]; ok && !notInstalled(n) {
 				reboot = append(reboot, n)
 			}
 		}
-	}
-	var notes []*catalog.Recipe
-	for _, r := range rs {
-		if r.UserNotes != "" {
-			notes = append(notes, r)
+		if len(reboot) > 0 {
+			out = append(out, ui.Pair{Item: "reboot", Reason: "required by " + strings.Join(reboot, ", ")})
 		}
 	}
-	if len(reboot) == 0 && len(notes) == 0 {
-		return
+	for _, r := range rs {
+		if r.UserNotes == "" {
+			continue
+		}
+		for i, l := range strings.Split(strings.TrimSpace(r.UserNotes), "\n") {
+			if i == 0 {
+				out = append(out, ui.Pair{Item: r.Name, Reason: "once per user: " + l})
+			} else {
+				out = append(out, ui.Pair{Reason: l})
+			}
+		}
 	}
-	a.out.Rule(ui.Yellow, "Notices")
-	if len(reboot) > 0 {
-		fmt.Fprintln(a.out.Out, "  Reboot required by: "+strings.Join(reboot, ", "))
-	}
-	for _, r := range notes {
-		fmt.Fprintln(a.out.Out, "  "+r.Name+", once per user:")
-		fmt.Fprintln(a.out.Out, "    "+r.UserNotes)
-	}
-	a.out.Blank()
+	return out
 }
 
 // unfinished lets dpkg recover once confirmed, then offers the earlier plan.

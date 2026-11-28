@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,6 @@ type txn struct {
 	notes     []*catalog.Recipe                    // per-user steps after install
 	prebuilt  map[string]string                    // recipe -> .deb already built (vendor .debs, repacks)
 	parts     map[string]string                    // package -> .deb of a recipe with several, installed as dependencies (ADR 0018)
-	leftover  string                               // notice after remove
 	restored  map[string]string                    // replaced packages coming back -> mark (ADR 0016)
 	unpinned  []string                             // hosts of unpinned repositories (ADR 0017)
 	sbNotes   []ui.Pair                            // Secure Boot notes
@@ -69,8 +69,9 @@ type txn struct {
 	tmp      string
 	actions  []apt.Action
 	unused   map[string]bool
-	final    map[string]bool // purged after the transaction: i386 packages, then dovy-i386
-	warnings []string        // repeated in Notices
+	final    map[string]bool     // purged after the transaction: i386 packages, then dovy-i386
+	warnings []string            // repeated in Notices
+	ready    map[string]apt.Size // packages built before the plan (vendor .debs, repacks): their sizes
 }
 
 // sourceOpts keeps only the source and list options, for root's download.
@@ -95,7 +96,10 @@ func (t *txn) withConfig(c *simConfig) error {
 			return err
 		}
 	}
-	copyAll := `cp /etc/apt/sources.list.d/* "$1"/ 2>/dev/null; cp /etc/apt/preferences.d/* "$2"/ 2>/dev/null; cp /var/lib/apt/lists/*_* "$3"/ 2>/dev/null; true`
+	// The lists are linked, not copied: they are hundreds of MB, often in a
+	// /tmp held in memory. apt replaces a list it updates with a new file, so
+	// the system's stay as they are.
+	copyAll := `cp /etc/apt/sources.list.d/* "$1"/ 2>/dev/null; cp /etc/apt/preferences.d/* "$2"/ 2>/dev/null; ln -s /var/lib/apt/lists/*_* "$3"/ 2>/dev/null; true`
 	if err := exec.Command("sh", "-c", copyAll, "sh", parts, prefs, lists).Run(); err != nil {
 		return err
 	}
@@ -239,16 +243,21 @@ func (t *txn) check() (surprises []string, kernel string) {
 	return surprises, kernel
 }
 
-func (t *txn) sections(sizes map[string]apt.Size, sources map[string]int64) ([]ui.Section, []ui.Count, []ui.Pair) {
+func (t *txn) sections(sizes map[string]apt.Size, sources map[string]int64, srcDownload int64) ([]ui.Section, []ui.Count, []ui.Pair) {
 	var ins, deps, down, rm, rmDeps []ui.Row
-	var download, disk int64
+	download, disk := srcDownload, int64(0)
 	built := false // a package dovy builds: its unpacked size is known only after download
 	for _, x := range t.actions {
 		switch {
 		case x.Op == "Inst" && t.versions[x.Name] != "":
 			size := "-"
-			if n := sources[x.Name]; n > 0 {
-				size, download, disk, built = ui.Bytes(n), download+n, disk+n, true
+			if s, ok := t.ready[x.Name]; ok { // already built: its real sizes
+				size, disk = ui.Bytes(s.Download), disk+s.Installed
+				if x.Old != "" {
+					disk -= t.inst[x.Name].Size
+				}
+			} else if n := sources[x.Name]; n > 0 {
+				size, disk, built = ui.Bytes(n), disk+n, true
 			}
 			note := ""
 			switch {
@@ -332,33 +341,117 @@ func (t *txn) sections(sizes map[string]apt.Size, sources map[string]int64) ([]u
 	return secs, counts, totals
 }
 
-// All servers are asked at once; a file already in the cache answers for itself.
-func sourceSizes(rs []*catalog.Recipe) map[string]int64 {
+// sourceSizes is each package's source size, and the part of it not in the
+// cache yet: what the Download step fetches. All servers are asked at once;
+// a file already in the cache answers for itself.
+func sourceSizes(rs []*catalog.Recipe) (sizes map[string]int64, download int64) {
 	cache, _ := build.CacheDir()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
-	sizes := map[string]int64{}
+	sizes = map[string]int64{}
+	add := func(pkg string, n int64, cached bool) {
+		if n <= 0 {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		sizes[pkg] += n
+		if !cached {
+			download += n
+		}
+	}
+	inCache := func(sum string) (int64, bool) {
+		fi, err := os.Stat(filepath.Join(cache, "sources", sum))
+		if cache == "" || err != nil {
+			return 0, false
+		}
+		return fi.Size(), true
+	}
 	for _, r := range rs {
+		if r.Kind == catalog.TestingRebuild { // the .dsc lists its files with their sizes
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				files, err := build.DscFiles(r, cache)
+				if err != nil {
+					return
+				}
+				for _, f := range files {
+					_, cached := inCache(f.SHA256)
+					add(r.Package(), f.Size, cached)
+				}
+			}()
+		}
 		for _, s := range r.Sources {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var n int64
-				if fi, err := os.Stat(filepath.Join(cache, "sources", s.SHA256)); cache != "" && err == nil {
-					n = fi.Size()
+				if n, ok := inCache(s.SHA256); ok {
+					add(r.Package(), n, true)
 				} else {
-					n = fetch.Size(s.URL)
-				}
-				if n > 0 {
-					mu.Lock()
-					sizes[r.Package()] += n
-					mu.Unlock()
+					add(r.Package(), fetch.Size(s.URL), false)
 				}
 			}()
 		}
 	}
 	wg.Wait()
-	return sizes
+	return sizes, download
+}
+
+// get fetches one file with the download line, and says whether it came from
+// the network or the cache.
+func (a *app) get(url, sum, dir string) (string, error) {
+	before, _ := os.Stat(filepath.Join(dir, sum))
+	l := a.fetching(url)
+	path, err := fetch.Get(url, sum, dir)
+	l.Stop()
+	if err != nil {
+		return "", err
+	}
+	after, _ := os.Stat(path)
+	verb, color := "Fetched:", ui.Green
+	if before != nil && after != nil && os.SameFile(before, after) {
+		verb, color = "Cached:", ui.Dim
+	}
+	a.out.Say(color, verb, fmt.Sprintf("%s [%s] sha256 ok", filepath.Base(url), ui.Bytes(after.Size())))
+	return path, nil
+}
+
+// readySizes reads the packages built before the plan is shown (vendor .debs,
+// repacks, parts): the file's size, and what it takes once installed.
+func (t *txn) readySizes() map[string]apt.Size {
+	paths := map[string]string{}
+	for _, r := range t.build {
+		if d := t.prebuilt[r.Name]; d != "" {
+			paths[r.Package()] = d
+		}
+	}
+	for p, d := range t.parts {
+		paths[p] = d
+	}
+	m := map[string]apt.Size{}
+	for p, d := range paths {
+		fi, err := os.Stat(d)
+		out, ferr := exec.Command("dpkg-deb", "-f", d, "Installed-Size").Output()
+		if err != nil || ferr != nil {
+			continue
+		}
+		kib, _ := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+		m[p] = apt.Size{Download: fi.Size(), Installed: kib * 1024}
+	}
+	return m
+}
+
+// toFetch is what apt downloads: the plan's Debian packages not already in
+// its archive cache.
+func (t *txn) toFetch(sizes map[string]apt.Size) int64 {
+	var n int64
+	for _, x := range t.actions {
+		if s, ok := sizes[x.Name]; ok && x.Op == "Inst" && t.versions[x.Name] == "" && len(archived(x)) == 0 {
+			n += s.Download
+		}
+	}
+	return n
 }
 
 func lastLine(path string) string {
@@ -398,8 +491,15 @@ func (a *app) run(t *txn) int {
 			fetched = append(fetched, r)
 		}
 	}
-	sized := make(chan map[string]int64, 1)
-	go func() { sized <- sourceSizes(fetched) }() // while apt plans
+	type sized struct {
+		each     map[string]int64
+		download int64
+	}
+	sizing := make(chan sized, 1)
+	go func() { // while apt plans
+		each, download := sourceSizes(fetched)
+		sizing <- sized{each, download}
+	}()
 
 	// apt plans with control-only stubs; a vendor .deb has its own dependencies,
 	// so it is fetched and repacked now.
@@ -517,8 +617,11 @@ func (a *app) run(t *txn) int {
 		}
 	}
 	a.at("sizes")
-	sources := <-sized
-	secs, counts, totals := t.sections(apt.Sizes(t.opts, debian), sources)
+	got := <-sizing
+	sources := got.each
+	t.ready = t.readySizes()
+	debSizes := apt.Sizes(t.opts, debian)
+	secs, counts, totals := t.sections(debSizes, sources, got.download)
 	a.wait.Stop()
 	if len(secs) == 0 {
 		t.dropBuilt()
@@ -607,19 +710,27 @@ func (a *app) run(t *txn) int {
 		a.out.Rule("", "Download")
 		for _, r := range fetched {
 			for _, s := range r.Sources {
-				l := a.fetching(s.URL)
-				path, err := fetch.Get(s.URL, s.SHA256, filepath.Join(cache, "sources"))
-				l.Stop()
-				if err != nil {
+				if _, err := a.get(s.URL, s.SHA256, filepath.Join(cache, "sources")); err != nil {
 					return fail(err.Error(), "unchanged", "check the network, then: "+again)
 				}
-				fi, _ := os.Stat(path)
-				a.out.Say(ui.Green, "Fetched:", fmt.Sprintf("%s [%s] sha256 ok", filepath.Base(s.URL), ui.Bytes(fi.Size())))
+			}
+			if r.Kind != catalog.TestingRebuild {
+				continue
+			}
+			// The files its .dsc lists, here too: the build then has them.
+			files, err := build.DscFiles(r, cache)
+			if err != nil {
+				return fail(err.Error(), "unchanged", "check the network, then: "+again)
+			}
+			for _, f := range files {
+				if _, err := a.get(f.URL, f.SHA256, filepath.Join(cache, "sources")); err != nil {
+					return fail(err.Error(), "unchanged", "check the network, then: "+again)
+				}
 			}
 		}
 		if len(debian) > 0 {
 			args := append(append(append([]string{"install", "--download-only", "--allow-downgrades", "-y"}, apt.Options...), t.sourceOpts()...), pkgArgs(debian)...)
-			l := a.stepping(ui.Green, "Fetching")
+			l := a.stepping(ui.Green, "Fetching", true, t.toFetch(debSizes))
 			err := apt.Run(logf, a.aptLine(nil, nil), args...)
 			l.Stop()
 			if err != nil {
@@ -636,22 +747,30 @@ func (a *app) run(t *txn) int {
 		d, built := t.prebuilt[r.Name], ""
 		if d == "" {
 			if build.Sourced(r) {
-				a.out.Say(ui.Green, "Building:", "in the sandbox; output in "+build.LogPath(cache, r.Name))
+				a.out.Say(ui.Yellow, "Building:", "in the sandbox; output in "+build.LogPath(cache, r.Name))
 			}
+			// A source build names its phase, counting down from what that
+			// phase took last time on this machine.
+			var m ui.Meter
+			a.file.Store(nil)
 			l := a.out.Live(ui.Yellow, "Building", func(l *ui.Live) (string, string) {
-				if !build.Sourced(r) {
+				if text, ok := a.downloading(&m); ok { // its sources, from a .dsc
+					return text, ""
+				}
+				phase, since := build.Phase()
+				if !build.Sourced(r) || phase == "" {
 					return r.Name, ""
 				}
-				return r.Name + "  " + l.Elapsed(), lastLine(build.LogPath(cache, r.Name))
+				return r.Name + "  " + phase + "  " + ui.Countdown(time.Since(since), build.Estimate(cache, r.Name, phase)), lastLine(build.LogPath(cache, r.Name))
 			})
 			d, err = build.Recipe(r, t.release, cache)
-			took := l.Elapsed()
+			took := l.Since()
 			l.Stop()
 			if err != nil {
 				return fail(err.Error(), "unchanged", "report it to the recipe's maintainer: "+r.Maintainer)
 			}
 			if build.Sourced(r) {
-				built = " in " + took
+				built = " in " + ui.Duration(took)
 			}
 			if missing := t.unplanned(d); len(missing) > 0 {
 				return fail(r.Name+" needs "+strings.Join(missing, ", ")+", not in the plan", "unchanged; the build is kept in "+filepath.Join(cache, "debs"),
@@ -713,6 +832,8 @@ func (a *app) run(t *txn) int {
 		}
 	}
 	update := func() error {
+		l := a.stepping(ui.Cyan, "Refreshing", true, 0)
+		defer l.Stop()
 		return apt.Run(logf, a.aptLine(nil, nil), append([]string{"update"}, apt.Options...)...)
 	}
 	if len(debs) > 0 || len(t.caps) > 0 {
@@ -785,7 +906,7 @@ func (a *app) run(t *txn) int {
 		opts = apt.RestoreConfig()
 	}
 	doing := map[string][2]string{"install": {ui.Green, "Installing"}, "remove": {ui.Red, "Removing"}, "upgrade": {ui.Green, "Upgrading"}}[t.verb]
-	l := a.stepping(doing[0], doing[1])
+	l := a.stepping(doing[0], doing[1], false, 0)
 	err = apt.Run(logf, a.aptLine(versions, &t.warnings), append(append(append([]string{"install", "-y"}, t.flags()...), opts...), args...)...)
 	l.Stop()
 	if err != nil {
@@ -851,7 +972,7 @@ func (a *app) run(t *txn) int {
 					line(l)
 				}
 			}
-			l := a.stepping(ui.Red, "Removing")
+			l := a.stepping(ui.Red, "Removing", false, 0)
 			err := apt.Run(logf, quiet, pargs...)
 			l.Stop()
 			if err != nil {
@@ -905,25 +1026,18 @@ func (a *app) run(t *txn) int {
 	clear()
 	t.dropBuilt(debs...)
 	a.pruneCache()
+	// One Notices section: what needs the user, most urgent first.
+	var notes []ui.Pair
+	for _, w := range t.warnings {
+		notes = append(notes, ui.Pair{Item: "warning", Reason: w})
+	}
+	notes = append(notes, t.sbNotes...)
+	notes = append(notes, userNotices(t.notes, versions)...)
+	notes = append(notes, t.notices...)
 	a.out.Blank()
-	if len(t.warnings) > 0 {
-		a.out.Rule(ui.Yellow, "Notices")
-		for _, w := range t.warnings {
-			a.out.Say(ui.Yellow, "Warning:", w)
-		}
-		a.out.Blank()
+	if len(notes) > 0 {
+		a.out.Pairs(ui.Yellow, "Notices", notes) // ends with a blank line
 	}
-	if len(t.sbNotes) > 0 {
-		a.out.Pairs(ui.Yellow, "Notices", t.sbNotes)
-		a.out.Blank()
-	}
-	a.notices(t.notes, versions)
-	if t.leftover != "" {
-		a.out.Rule(ui.Yellow, "Notices")
-		fmt.Fprintln(a.out.Out, "  "+t.leftover)
-		a.out.Blank()
-	}
-	a.showNotices(t.notices)
 	verb := map[string]string{"install": "installed", "remove": "removed", "upgrade": "upgraded"}[t.verb]
 	if len(t.reinstall) > 0 {
 		verb = "reinstalled"
