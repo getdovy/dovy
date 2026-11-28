@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/getdovy/dovy/internal/apt"
 	"github.com/getdovy/dovy/internal/build"
@@ -257,38 +258,84 @@ func pkgName(arg string) string {
 	return strings.TrimSuffix(n, "-")
 }
 
+// offer is what a repacked repository has for a recipe, read from its
+// signed index: the version, and where the .deb is with its size and sha256.
+type offer struct {
+	Version, URL, SHA256 string
+	Size                 int64
+	Refusal              [2]string // why it cannot be used; Version is then ""
+}
+
+// offers reads each repacked repository once, all of them at once (network
+// bound), and downloads nothing: a package is fetched only to be installed.
 // The repository is read as the user through a temporary apt configuration,
 // never added to the system's apt (ADR 0014).
-func (t *txn) repacked(r *catalog.Recipe, cache string) (path, version string, refusal [2]string, err error) {
-	q := r.Repo
+func (t *txn) offers(rs []*catalog.Recipe) (map[string]offer, error) {
+	byRepo := map[*catalog.Repository][]*catalog.Recipe{}
+	for _, r := range rs {
+		byRepo[r.Repo] = append(byRepo[r.Repo], r)
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	out, errs := map[string]offer{}, map[string]error{}
+	for q, who := range byRepo {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := t.readRepo(q, who)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs[q.Name] = err
+			}
+			for n, o := range got {
+				out[n] = o
+			}
+		}()
+	}
+	wg.Wait()
+	for _, n := range sortedKeys(errs) { // the same error every run
+		return out, errs[n]
+	}
+	return out, nil
+}
+
+func (t *txn) readRepo(q *catalog.Repository, rs []*catalog.Recipe) (map[string]offer, error) {
+	out := map[string]offer{}
 	host := capability.Host(q.URI)
+	refuse := func(why, found string) (map[string]offer, error) {
+		for _, r := range rs {
+			out[r.Name] = offer{Refusal: [2]string{why, found}}
+		}
+		return out, nil
+	}
 	if s := capability.UsedBy(capability.System("/etc/apt"), host); s != nil {
-		return "", "", [2]string{host + " is already configured outside dovy", s.File + "; remove it, then try again"}, nil
+		return refuse(host+" is already configured outside dovy", s.File+"; remove it, then try again")
 	}
 	b, err := fetch.Bytes(q.KeyURL, 1<<20)
 	if err != nil {
-		return "", "", refusal, err
+		return nil, err
 	}
 	k, err := pgp.Read(b)
 	if err != nil {
-		return "", "", [2]string{"vendor key unreadable", err.Error()}, nil
+		return refuse("vendor key unreadable", err.Error())
 	}
 	if !k.Matches(q.Fingerprints) {
-		return "", "", [2]string{q.Name + " key fingerprints differ from the catalog", strings.Join(k.Fingerprints, ", ")}, nil
+		return refuse(q.Name+" key fingerprints differ from the catalog", strings.Join(k.Fingerprints, ", "))
 	}
 	dir := filepath.Join(t.tmp, "repack", q.Name)
-	parts, lists, dl := filepath.Join(dir, "parts"), filepath.Join(dir, "lists"), filepath.Join(cache, "vendor", q.Name)
-	for _, d := range []string{parts, filepath.Join(lists, "partial"), filepath.Join(dir, "cache", "archives", "partial"), dl} {
+	parts, lists := filepath.Join(dir, "parts"), filepath.Join(dir, "lists")
+	for _, d := range []string{parts, filepath.Join(lists, "partial"), filepath.Join(dir, "cache", "archives", "partial")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
-			return "", "", refusal, err
+			return nil, err
 		}
 	}
 	keyring := filepath.Join(dir, "key.pgp")
 	if err := os.WriteFile(keyring, k.Binary, 0o644); err != nil {
-		return "", "", refusal, err
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(parts, q.Name+".sources"), []byte(capability.RepoSource(q, keyring, nil)), 0o644); err != nil {
-		return "", "", refusal, err
+		return nil, err
 	}
 	// No dpkg status: an installed repack (2.105.0-1~dovy13) sorts above
 	// the vendor version (2.105.0), becomes the candidate and has no source here.
@@ -296,28 +343,80 @@ func (t *txn) repacked(r *catalog.Recipe, cache string) (path, version string, r
 		"-o", "Dir::Etc::PreferencesParts=" + parts, "-o", "Dir::State::Lists=" + lists,
 		"-o", "Dir::State::status=/dev/null",
 		"-o", "Dir::Cache=" + filepath.Join(dir, "cache"), "-o", "Debug::NoLocking=1"}
-	for _, args := range [][]string{{"update"}, {"download", r.Name}} {
-		cmd := exec.Command("apt-get", append(append([]string{}, opts...), args...)...)
-		cmd.Dir = dl
-		if out, err := cmd.CombinedOutput(); err != nil {
-			return "", "", refusal, fmt.Errorf("%s repository: apt-get %s: %s", q.Name, args[0], strings.TrimSpace(string(out)))
+	run := func(tool string, args ...string) (string, error) {
+		b, err := exec.Command(tool, append(append([]string{}, opts...), args...)...).CombinedOutput()
+		if err != nil {
+			return "", fmt.Errorf("%s repository: %s %s: %s", q.Name, tool, args[0], strings.TrimSpace(string(b)))
+		}
+		return string(b), nil
+	}
+	if _, err := run("apt-get", "update"); err != nil {
+		return nil, err
+	}
+	for _, r := range rs {
+		show, err := run("apt-cache", "show", "--no-all-versions", r.Name)
+		if err != nil {
+			return nil, err
+		}
+		uris, err := run("apt-get", "--print-uris", "download", r.Name)
+		if err != nil {
+			return nil, err
+		}
+		o, err := parseOffer(show, uris)
+		if err != nil {
+			return nil, fmt.Errorf("%s repository: %s: %w", q.Name, r.Name, err)
+		}
+		if apt.Compare(o.Version, r.Version) < 0 {
+			o = offer{Refusal: [2]string{"the repository offers " + o.Version + ", older than the reviewed " + r.Version, host}}
+		}
+		out[r.Name] = o
+	}
+	return out, nil
+}
+
+// parseOffer reads the index entry (apt-cache show: Version, Size, SHA256)
+// and the URL apt-get --print-uris gives ("'url' file size HASH:value"; its
+// hash is the strongest the index has, such as SHA512, so it is not used).
+func parseOffer(show, uris string) (offer, error) {
+	var o offer
+	for _, l := range strings.Split(show, "\n") {
+		if l == "" && o.Version != "" { // the first entry only
+			break
+		}
+		k, v, _ := strings.Cut(l, ": ")
+		switch k {
+		case "Version":
+			o.Version = strings.TrimSpace(v)
+		case "Size":
+			o.Size, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		case "SHA256":
+			o.SHA256 = strings.TrimSpace(v)
 		}
 	}
-	got, _ := filepath.Glob(filepath.Join(dl, r.Name+"_*.deb"))
-	newest := ""
-	for _, g := range got {
-		v, _ := exec.Command("dpkg-deb", "-f", g, "Version").Output()
-		if ver := strings.TrimSpace(string(v)); newest == "" || apt.Compare(ver, version) > 0 {
-			newest, version = g, ver
+	for _, l := range strings.Split(uris, "\n") {
+		if f := strings.Fields(l); len(f) == 4 && strings.HasPrefix(f[0], "'https://") {
+			o.URL = strings.Trim(f[0], "'")
 		}
 	}
-	if newest == "" {
-		return "", "", refusal, fmt.Errorf("%s repository: no %s downloaded", q.Name, r.Name)
+	switch {
+	case o.Version == "" || o.URL == "":
+		return offer{}, fmt.Errorf("not in the index, or not over https")
+	case len(o.SHA256) != 64:
+		return offer{}, fmt.Errorf("no SHA256 in the index")
 	}
-	if apt.Compare(version, r.Version) < 0 {
-		return "", "", [2]string{"the repository offers " + version + ", older than the reviewed " + r.Version, host}, nil
+	return o, nil
+}
+
+// dovyVersion is the version a repack of o installs as (ADR 0010).
+func (t *txn) dovyVersion(r *catalog.Recipe, o offer) string {
+	return fmt.Sprintf("%s-%d~dovy%d", o.Version, r.Rev(), t.release)
+}
+
+// repack downloads o, checked by its sha256, and restamps it.
+func (t *txn) repack(r *catalog.Recipe, o offer, cache string) (string, error) {
+	p, err := fetch.GetSized(o.URL, o.SHA256, o.Size, filepath.Join(cache, "vendor", r.Repo.Name))
+	if err != nil {
+		return "", err
 	}
-	version = fmt.Sprintf("%s-%d~dovy%d", version, r.Rev(), t.release) // ADR 0010
-	path, err = build.Repack(r, newest, version, cache)
-	return path, version, refusal, err
+	return build.Repack(r, p, t.dovyVersion(r, o), cache)
 }

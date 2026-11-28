@@ -12,12 +12,29 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/getdovy/dovy/internal/apt"
 )
 
 type Box struct {
 	Dir      string // cache/sandbox
 	Codename string // Debian release, e.g. trixie
 	Log      io.Writer
+	Phase    func(name string) // told when a step really runs: a cached one is never named
+}
+
+// The phases a build goes through; each has its own time, so a countdown
+// from the last build is not thrown by a cached step.
+const (
+	PhaseBase  = "preparing the sandbox"
+	PhaseLayer = "installing build tools"
+	PhaseBuild = "building"
+)
+
+func (b *Box) phase(name string) {
+	if b.Phase != nil {
+		b.Phase(name)
+	}
 }
 
 // userns maps the user to root and the subuid range to the rest, so dpkg works inside.
@@ -54,6 +71,7 @@ func (b *Box) Base() error {
 	if _, err := os.Stat(filepath.Join(b.base(), "usr/bin/umount")); b.baseID() != "" && err == nil {
 		return nil
 	}
+	b.phase(PhaseBase)
 	os.Remove(filepath.Join(b.Dir, "base.id"))
 	if err := os.MkdirAll(b.Dir, 0o755); err != nil {
 		return err
@@ -63,11 +81,43 @@ func (b *Box) Base() error {
 	}
 	tar := filepath.Join(b.Dir, "base.tar")
 	defer os.Remove(tar)
+	// The packages of the last base are given to mmdebstrap and the new
+	// ones kept, in the folder the build layers use: a new base then takes
+	// 30 s, not 2 min. apt checks each against the index; the base's tar
+	// holds none of them. They pass through folders of .deb files only,
+	// copied by mmdebstrap itself, as the user: its shell hooks run as a
+	// sandbox user that cannot enter a private home, and the layers' apt
+	// leaves a partial/ folder only its own user can read.
+	arch := b.archives()
+	in, out := filepath.Join(b.Dir, "base-in"), filepath.Join(b.Dir, "base-out")
+	for _, d := range []string{in, out} {
+		if err := Remove(d); err != nil {
+			return err
+		}
+	}
+	defer Remove(in)
+	defer Remove(out)
+	for _, d := range []string{arch, in, out} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	debs, _ := filepath.Glob(filepath.Join(arch, "*.deb"))
+	for _, d := range debs {
+		if os.Link(d, filepath.Join(in, filepath.Base(d))) != nil {
+			copyFile(d, filepath.Join(in, filepath.Base(d)))
+		}
+	}
 	mirror := "https://deb.debian.org/debian"
 	c := b.Codename
 	args := []string{"--mode=unshare", "--variant=buildd", "--format=tar", "--components=main",
 		"--include=ca-certificates,mount",
 		`--aptopt=APT::Install-Recommends "false"`, `--aptopt=Acquire::Languages "none"`,
+		"--skip=download/empty", "--skip=essential/unlink",
+		`--setup-hook=mkdir -p "$1"/var/cache/apt/archives`,
+		"--setup-hook=sync-in " + in + " /var/cache/apt/archives",
+		"--customize-hook=sync-out /var/cache/apt/archives " + out,
+		`--customize-hook=rm -f "$1"/var/cache/apt/archives/*.deb`,
 		c, tar,
 		"deb " + mirror + " " + c + " main",
 		"deb " + mirror + " " + c + "-updates main",
@@ -83,7 +133,62 @@ func (b *Box) Base() error {
 	if err := b.cmd(userns[0], append(userns[1:], "tar", "-xpf", tar, "-C", b.base(), "--exclude=./dev/*")...); err != nil {
 		return fmt.Errorf("unpacking the base: %w", err)
 	}
-	return os.WriteFile(filepath.Join(b.Dir, "base.id"), []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0o644)
+	if err := os.WriteFile(filepath.Join(b.Dir, "base.id"), []byte(time.Now().UTC().Format(time.RFC3339Nano)), 0o644); err != nil {
+		return err
+	}
+	got, _ := filepath.Glob(filepath.Join(out, "*.deb"))
+	for _, d := range got {
+		if err := os.Rename(d, filepath.Join(arch, filepath.Base(d))); err != nil {
+			copyFile(d, filepath.Join(arch, filepath.Base(d)))
+		}
+	}
+	pruneArchives(arch)
+	return nil
+}
+
+// copyFile is the fallback when a link or rename cannot be made.
+func copyFile(from, to string) error {
+	b, err := os.ReadFile(from)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(to, b, 0o644)
+}
+
+// pruneArchives keeps the newest .deb of each package and architecture, as
+// apt would use: the folder stays the size of one set of packages.
+func pruneArchives(dir string) {
+	debs, _ := filepath.Glob(filepath.Join(dir, "*.deb"))
+	newest := map[string]string{} // name_arch -> file
+	for _, d := range debs {
+		f := strings.Split(strings.TrimSuffix(filepath.Base(d), ".deb"), "_")
+		if len(f) != 3 {
+			continue
+		}
+		key := f[0] + "_" + f[2]
+		if old, ok := newest[key]; !ok || apt.Compare(debVersion(d), debVersion(old)) > 0 {
+			newest[key] = d
+		}
+	}
+	keep := map[string]bool{}
+	for _, d := range newest {
+		keep[d] = true
+	}
+	for _, d := range debs {
+		f := strings.Split(strings.TrimSuffix(filepath.Base(d), ".deb"), "_")
+		if len(f) == 3 && !keep[d] {
+			os.Remove(d)
+		}
+	}
+}
+
+// debVersion reads the version from apt's file name (an epoch's : is %3a).
+func debVersion(path string) string {
+	f := strings.Split(strings.TrimSuffix(filepath.Base(path), ".deb"), "_")
+	if len(f) != 3 {
+		return ""
+	}
+	return strings.ReplaceAll(f[1], "%3a", ":")
 }
 
 func (b *Box) Reset() error {
@@ -105,6 +210,7 @@ func (b *Box) Layer(name, key, work, script string) (string, error) {
 	if err := Remove(dir); err != nil {
 		return "", err
 	}
+	b.phase(PhaseLayer)
 	if err := b.run(b.base(), dir, work, script, true); err != nil {
 		Remove(dir)
 		return "", err
@@ -113,6 +219,7 @@ func (b *Box) Layer(name, key, work, script string) (string, error) {
 }
 
 func (b *Box) Run(layer, work, script string, network bool) error {
+	b.phase(PhaseBuild)
 	lower := b.base()
 	if layer != "" {
 		lower = filepath.Join(layer, "up") + ":" + lower

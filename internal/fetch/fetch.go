@@ -87,7 +87,11 @@ type readerFunc func([]byte) (int, error)
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // Get names files by sha256; a cached file with a wrong hash is removed.
-func Get(url, sum, dir string) (string, error) {
+func Get(url, sum, dir string) (string, error) { return GetSized(url, sum, -1, dir) }
+
+// GetSized is Get with the size known beforehand (from a signed index), for
+// progress when the server does not send it.
+func GetSized(url, sum string, size int64, dir string) (string, error) {
 	if !strings.HasPrefix(url, "https://") {
 		return "", fmt.Errorf("%s: https only", url)
 	}
@@ -112,7 +116,11 @@ func Get(url, sum, dir string) (string, error) {
 	}
 	defer os.Remove(f.Name())
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(f, h, &counter{url: url, total: resp.ContentLength}), body)
+	total := resp.ContentLength
+	if total <= 0 {
+		total = size
+	}
+	_, err = io.Copy(io.MultiWriter(f, h, &counter{url: url, total: total}), body)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}

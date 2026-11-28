@@ -62,6 +62,7 @@ func (a *app) upgrade() int {
 	// What cannot be upgraded is reported with what to do.
 	needs := map[string][]string{}
 	using := map[string]bool{}
+	var vendor []*catalog.Recipe // repacked: their repositories are read together
 	add := func(r *catalog.Recipe) {
 		x := capability.Expand(r, rs, codename)
 		t.replace(x, byRecipe, inst)
@@ -108,20 +109,8 @@ func (a *app) upgrade() int {
 		for _, c := range r.Needs() {
 			needs[c] = append(needs[c], name)
 		}
-		if r.Repo != nil && r.Repo.Repack { // newer vendor version (ADR 0014)
-			d, v, refusal, err := t.repacked(r, cache)
-			if err != nil || refusal[0] != "" {
-				t.notices = append(t.notices, ui.Pair{Item: name, Reason: "vendor check failed, kept as is: " + or(refusal[0], fmt.Sprint(err))})
-				continue
-			}
-			if apt.Compare(v, inst[byRecipe[name]].Version) > 0 {
-				add(r)
-				t.versions[r.Package()] = v
-				if t.prebuilt == nil {
-					t.prebuilt = map[string]string{}
-				}
-				t.prebuilt[r.Name] = d
-			}
+		if r.Repo != nil && r.Repo.Repack { // newer vendor version, checked below (ADR 0014)
+			vendor = append(vendor, r)
 			continue
 		}
 		if name == "dovy" && apt.Compare(inst[byRecipe[name]].Version, deb.Version(r, release)) > 0 {
@@ -152,6 +141,35 @@ func (a *app) upgrade() int {
 			} else if contains(r.Depends, m) {
 				t.notices = append(t.notices, ui.Pair{Item: name, Reason: "now needs " + m + ", which cannot be installed here: dovy show " + m})
 			}
+		}
+	}
+	// Vendor repositories are read at once; only a newer package is
+	// downloaded and repacked.
+	if len(vendor) > 0 {
+		a.at("reading vendor repositories")
+		offers, err := t.offers(vendor)
+		for _, r := range vendor {
+			o, ok := offers[r.Name]
+			if !ok || o.Refusal[0] != "" {
+				t.notices = append(t.notices, ui.Pair{Item: r.Name, Reason: "vendor check failed, kept as is: " + or(o.Refusal[0], fmt.Sprint(err))})
+				continue
+			}
+			v := t.dovyVersion(r, o)
+			if apt.Compare(v, inst[byRecipe[r.Name]].Version) <= 0 {
+				continue
+			}
+			a.at("repacking " + r.Name)
+			d, err := t.repack(r, o, cache)
+			if err != nil {
+				t.notices = append(t.notices, ui.Pair{Item: r.Name, Reason: "vendor download failed, kept as is: " + err.Error()})
+				continue
+			}
+			add(r)
+			t.versions[r.Package()] = v
+			if t.prebuilt == nil {
+				t.prebuilt = map[string]string{}
+			}
+			t.prebuilt[r.Name] = d
 		}
 	}
 	for _, x := range t.build {

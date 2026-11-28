@@ -11,7 +11,9 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+	"time"
 
+	"github.com/getdovy/dovy/internal/apt"
 	"github.com/getdovy/dovy/internal/build"
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/fetch"
@@ -32,10 +34,10 @@ type app struct {
 	// Live line state, written by other goroutines.
 	wait  *ui.Live               // while planning
 	step  atomic.Pointer[string] // planning step
-	file  atomic.Pointer[string] // file being fetched
+	file  atomic.Pointer[string] // file being fetched, from fetch.Progress
 	got   atomic.Int64           // its bytes so far
 	total atomic.Int64           // its size, or -1
-	pct   atomic.Int64           // apt's progress, percent
+	pct   atomic.Int64           // apt's progress, in hundredths of a percent
 	dl    atomic.Bool            // that step is a download
 	pkg   atomic.Pointer[string] // package apt is on
 }
@@ -43,65 +45,67 @@ type app struct {
 func (a *app) planning() func() {
 	a.at("reading packages")
 	a.file.Store(nil)
+	var m ui.Meter
+	// No clock: planning has no known length, and a count-up says nothing.
 	a.wait = a.out.Live(ui.Cyan, "Planning", func(l *ui.Live) (string, string) {
-		step := *a.step.Load()
-		if f := a.file.Load(); f != nil && *f != "" { // a vendor package fetched to plan it
-			step = "fetching " + *f + a.fetched()
+		if text, ok := a.downloading(&m); ok { // a vendor package fetched to plan it
+			return text, ""
 		}
-		return step, l.Elapsed()
+		return *a.step.Load(), ""
 	})
 	return a.wait.Stop
 }
 
 func (a *app) at(step string) { a.step.Store(&step) }
 
-// fetched returns " 42%", or the size so far when the total is unknown.
-func (a *app) fetched() string {
-	got, total := a.got.Load(), a.total.Load()
-	switch {
-	case total > 0:
-		return fmt.Sprintf(" %d%%", got*100/total)
-	case got > 0:
-		return " " + ui.Bytes(got)
+// downloading is the file fetch.Get is on, drawn as every download is.
+func (a *app) downloading(m *ui.Meter) (string, bool) {
+	f := a.file.Load()
+	if f == nil || *f == "" {
+		return "", false
 	}
-	return ""
+	return ui.Download(m, *f, a.got.Load(), a.total.Load(), time.Now()), true
 }
 
 // progress is the fetch.Progress callback.
 func (a *app) progress(url string, got, total int64) {
 	name := filepath.Base(url)
+	a.got.Store(got)
+	a.total.Store(total)
 	a.file.Store(&name)
 	if total > 0 && got >= total { // done: the step shows again
 		a.file.Store(nil)
 	}
-	a.got.Store(got)
-	a.total.Store(total)
 }
 
 func (a *app) fetching(url string) *ui.Live {
 	name := filepath.Base(url)
+	a.file.Store(nil)
 	a.got.Store(0)
 	a.total.Store(-1)
+	var m ui.Meter
 	return a.out.Live(ui.Green, "Fetching", func(l *ui.Live) (string, string) {
-		got, total := a.got.Load(), a.total.Load()
-		if total <= 0 {
-			return name + "  " + ui.Bytes(got), l.Rate(got)
-		}
-		return fmt.Sprintf("%s %3d%%  %s  %s of %s", ui.Bar(got, total, 16), got*100/total, name, ui.Bytes(got), ui.Bytes(total)), l.Rate(got)
+		return ui.Download(&m, name, a.got.Load(), a.total.Load(), time.Now()), ""
 	})
 }
 
-func (a *app) stepping(color, verb string) *ui.Live {
-	a.dl.Store(verb == "Fetching") // apt reports its own downloads in every step
+// stepping draws apt's progress. A download step with a known size (bytes
+// apt fetches) also shows bytes, speed and time left in bytes.
+func (a *app) stepping(color, verb string, download bool, size int64) *ui.Live {
+	a.dl.Store(download) // apt reports its own downloads in every step
 	a.pct.Store(0)
 	a.pkg.Store(nil)
+	var m ui.Meter
 	return a.out.Live(color, verb, func(l *ui.Live) (string, string) {
-		pct := a.pct.Load()
-		s := fmt.Sprintf("%s %3d%%", ui.Bar(pct, 100, 16), pct)
+		pct := float64(a.pct.Load()) / 100
+		pkg := ""
 		if p := a.pkg.Load(); p != nil {
-			s += "  " + *p
+			pkg = *p
 		}
-		return s, l.Elapsed()
+		if download && size > 0 {
+			return ui.StepBytes(&m, verb, pct, size, time.Now(), pkg), ""
+		}
+		return ui.Step(&m, verb, pct, time.Now(), pkg), ""
 	})
 }
 
@@ -165,8 +169,15 @@ func (a *app) load() (map[string]*catalog.Recipe, int) {
 	return rs, exitOK
 }
 
+// verified is the one line saying which catalog release a run uses, its
+// signature checked.
+func (a *app) verified(more string) {
+	tag, _ := catalog.Tag(a.dir)
+	fmt.Fprintln(a.out.Out, a.out.Paint(ui.Green, "Catalog verified:")+" "+tag+"."+more)
+}
+
 func (a *app) update() int {
-	l := a.out.Live(ui.Cyan, "Fetching", func(l *ui.Live) (string, string) { return "catalog", l.Elapsed() })
+	l := a.out.Live(ui.Cyan, "Fetching", func(l *ui.Live) (string, string) { return "catalog", "" })
 	c, err := catalog.Update(a.dir, a.url, a.signers)
 	l.Stop()
 	if err != nil {
@@ -188,7 +199,7 @@ func (a *app) update() int {
 		a.errs.Say(ui.Yellow, "Skipped:", s.Tag+": "+s.Why)
 	}
 	if len(c.Added)+len(c.Updated)+len(c.Dropped) == 0 {
-		fmt.Fprintln(a.out.Out, "Catalog verified: "+c.Tag+". Nothing new.")
+		a.verified(" Nothing new.")
 		return exitOK
 	}
 	a.out.Rule("", "Catalog updated")
@@ -231,7 +242,7 @@ func (a *app) rows() ([]row, int) {
 			if gone(r) {
 				x.note = note(r)
 			}
-			if want := offered(r); want != "" && upstream(v) != want {
+			if want := newer(r, v); want != "" {
 				x.status = "update " + want
 			}
 		}
@@ -256,6 +267,20 @@ func offered(r *catalog.Recipe) string {
 		return ""
 	}
 	return r.Upstream()
+}
+
+// newer is the version the catalog offers over the installed v; "" when
+// none. A repacked recipe's version is the oldest it accepts (ADR 0014):
+// anything at least that is current, and newer ones come with dovy upgrade.
+func newer(r *catalog.Recipe, v string) string {
+	want := offered(r)
+	switch {
+	case want == "" || upstream(v) == want:
+		return ""
+	case r.Repo != nil && r.Repo.Repack && apt.Compare(upstream(v), want) >= 0:
+		return ""
+	}
+	return want
 }
 
 // upstream strips the Debian revision: 1.0.0.85-1~dovy1 -> 1.0.0.85.
@@ -286,12 +311,14 @@ func (a *app) list(args []string) int {
 	if code != exitOK {
 		return code
 	}
-	filter := ""
+	// Plain list: what is installed, the list that stays short as the
+	// catalog grows; --installed is kept as its old name.
+	filter := "--installed"
 	if len(args) == 1 {
 		filter = args[0]
 	}
 	keep := map[string]func(row) bool{
-		"":            func(row) bool { return true },
+		"--all":       func(row) bool { return true },
 		"--installed": func(r row) bool { return r.status != "available" && r.status != "not available" },
 		"--updates":   func(r row) bool { return strings.HasPrefix(r.status, "update") },
 		"--orphaned":  func(r row) bool { return r.status == "orphaned" },
@@ -302,14 +329,46 @@ func (a *app) list(args []string) int {
 			grid = append(grid, [4]string{r.name, r.version, r.status, r.note})
 		}
 	}
-	title := map[string]string{"": "Catalog", "--installed": "Installed", "--updates": "Updates", "--orphaned": "Orphaned"}[filter]
+	title := map[string]string{"--all": "Catalog", "--installed": "Installed", "--updates": "Updates", "--orphaned": "Orphaned"}[filter]
 	a.out.Grid(fmt.Sprintf("%s (%d)", title, len(grid)), [4]string{"Recipe", "Version", "Status", "Note"}, grid)
-	hint := map[string]string{"--updates": "Apply: dovy upgrade", "--orphaned": "Remove: dovy remove <recipe>"}[filter]
-	if hint != "" && len(grid) > 0 {
+	var hints []string
+	switch {
+	case filter == "--updates" && len(grid) > 0:
+		hints = append(hints, "Apply: dovy upgrade")
+	case filter == "--orphaned" && len(grid) > 0:
+		hints = append(hints, "Remove: dovy remove <recipe>")
+	case filter == "--installed":
+		for _, g := range grid {
+			if strings.HasPrefix(g[2], "update") {
+				hints = append(hints, "Updates: dovy upgrade")
+				break
+			}
+		}
+		hints = append(hints, "More: dovy search <word>, or the whole catalog: dovy list --all")
+	}
+	if len(hints) > 0 {
 		a.out.Blank()
-		fmt.Fprintln(a.out.Out, a.out.Paint(ui.Dim, hint))
+		for _, h := range hints {
+			fmt.Fprintln(a.out.Out, a.out.Paint(ui.Dim, h))
+		}
 	}
 	return exitOK
+}
+
+// searchRank: most relevant first, the name itself, names starting with the
+// word, names holding it, then descriptions; -1 for no match.
+func searchRank(r row, w string) int {
+	switch {
+	case r.name == w:
+		return 0
+	case strings.HasPrefix(r.name, w):
+		return 1
+	case strings.Contains(r.name, w):
+		return 2
+	case strings.Contains(strings.ToLower(r.description), w):
+		return 3
+	}
+	return -1
 }
 
 func (a *app) search(word string) int {
@@ -318,11 +377,17 @@ func (a *app) search(word string) int {
 		return code
 	}
 	w := strings.ToLower(word)
-	var grid [][4]string
+	rank := func(r row) int { return searchRank(r, w) }
+	var hits []row
 	for _, r := range rows {
-		if strings.Contains(r.name, w) || strings.Contains(strings.ToLower(r.description), w) {
-			grid = append(grid, [4]string{r.name, r.version, r.status, r.description})
+		if rank(r) >= 0 {
+			hits = append(hits, r)
 		}
+	}
+	sort.SliceStable(hits, func(i, j int) bool { return rank(hits[i]) < rank(hits[j]) })
+	var grid [][4]string
+	for _, r := range hits {
+		grid = append(grid, [4]string{r.name, r.version, r.status, r.description})
 	}
 	if len(grid) == 0 {
 		fmt.Fprintf(a.out.Out, "No recipe matches %q.\n", word)
@@ -379,7 +444,7 @@ func (a *app) show(args []string) int {
 	version := r.Upstream()
 	if v, ok := inst[name]; ok {
 		version = v + " (installed)"
-		if want := offered(r); want != "" && upstream(v) != want {
+		if want := newer(r, v); want != "" {
 			version += ", " + want + " available"
 		}
 	}

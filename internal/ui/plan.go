@@ -1,6 +1,9 @@
 package ui
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 type Row struct {
 	Name, Version, Source, Size, Note string
@@ -56,7 +59,14 @@ func (u *UI) Pairs(color, title string, rows []Pair) {
 		w = max(w, width(r.Item))
 	}
 	for _, r := range rows {
-		u.line(indent + pad(r.Item, w) + "  " + u.Paint(Dim, r.Reason))
+		n := len(indent) + w + 2
+		for i, l := range u.fit(n, r.Reason) {
+			head := indent + pad(r.Item, w) + "  "
+			if i > 0 {
+				head = strings.Repeat(" ", n)
+			}
+			u.line(head + u.Paint(Dim, l))
+		}
 	}
 	u.Blank()
 }
@@ -82,9 +92,23 @@ func (u *UI) Grid(title string, header [4]string, rows [][4]string) {
 			w[i] = max(w[i], width(r[i]))
 		}
 	}
-	u.line(indent + u.Paint(Dim, pad(header[0], w[0])+"  "+pad(header[1], w[1])+"  "+pad(header[2], w[2])+"  "+header[3]))
+	room := u.Width - len(indent) - w[0] - w[1] - w[2] - 6 // the last column: cut to the terminal
+	cut := func(s string) string {
+		if u.Wrap && room >= 10 && width(s) > room {
+			return string([]rune(s)[:room-3]) + "..."
+		}
+		return s
+	}
+	head := indent + u.Paint(Dim, pad(header[0], w[0])+"  "+pad(header[1], w[1])+"  "+pad(header[2], w[2])+"  "+cut(header[3]))
+	u.line(head)
+	defer func() { // taller than the terminal: the header again, under the last row
+		if u.Height > 0 && len(rows)+2 > u.Height {
+			u.line(head)
+		}
+	}()
 	for _, r := range rows {
-		u.line(indent + pad(r[0], w[0]) + "  " + pad(r[1], w[1]) + "  " + u.Paint(statusColor(r[2]), pad(r[2], w[2])) + "  " + u.Paint(Dim, r[3]))
+		last := cut(r[3])
+		u.line(indent + pad(r[0], w[0]) + "  " + pad(r[1], w[1]) + "  " + u.Paint(statusColor(r[2]), pad(r[2], w[2])) + "  " + u.Paint(Dim, last))
 	}
 }
 

@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/getdovy/dovy/internal/build"
 	"github.com/getdovy/dovy/internal/catalog"
@@ -59,24 +61,19 @@ func (a *app) check() int {
 	sort.Strings(ours)
 	// A vendor's package runs the vendor's scripts, which may rewrite its files:
 	// reported, not a problem.
-	var vendor []string
+	// Each set is checked once: dpkg's output does not say whose file it is.
+	var vendor, own []string
 	for _, p := range ours {
 		if r := rs[inst[p].Recipe]; r != nil && (build.IsDeb(r) || r.Repo != nil && r.Repo.Repack) {
 			vendor = append(vendor, p)
+		} else {
+			own = append(own, p)
 		}
 	}
-	altered, edited := verify(ours)
-	theirs, _ := verify(vendor)
-	changed := map[string]bool{}
-	for _, f := range theirs {
-		changed[f] = true
-	}
-	var byHand []string
-	for _, f := range altered {
-		if !changed[f] {
-			byHand = append(byHand, f)
-		}
-	}
+	byHand, edited := verify(own)
+	theirs, edited2 := verify(vendor)
+	edited = append(edited, edited2...)
+	sort.Strings(edited)
 	if len(byHand) > 0 {
 		bad("dovy's files changed by hand: "+brief(byHand), "dovy install --reinstall <recipe>")
 	} else {
@@ -197,21 +194,41 @@ func brief(s []string) string {
 	return fmt.Sprintf("%s, and %d more", strings.Join(s[:5], ", "), len(s)-5)
 }
 
-// Edited conffiles are returned apart: they are kept by design.
+// verify runs dpkg --verify, which hashes every file, spread over the CPUs:
+// a kernel alone is hundreds of MB. Edited conffiles are returned apart:
+// they are kept by design.
 func verify(pkgs []string) (altered, edited []string) {
 	if len(pkgs) == 0 {
 		return nil, nil
 	}
-	out, _ := exec.Command("dpkg", append([]string{"--verify"}, pkgs...)...).Output()
-	for _, l := range strings.Split(string(out), "\n") {
-		f := strings.Fields(l)
-		switch {
-		case len(f) == 3 && f[1] == "c":
-			edited = append(edited, f[2])
-		case len(f) == 2:
-			altered = append(altered, f[1])
+	n := min(runtime.NumCPU(), len(pkgs))
+	groups := make([][]string, n)
+	for i, p := range pkgs {
+		groups[i%n] = append(groups[i%n], p)
+	}
+	outs := make([][]byte, n)
+	var wg sync.WaitGroup
+	for i, g := range groups {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			outs[i], _ = exec.Command("dpkg", append([]string{"--verify"}, g...)...).Output()
+		}()
+	}
+	wg.Wait()
+	for _, out := range outs {
+		for _, l := range strings.Split(string(out), "\n") {
+			f := strings.Fields(l)
+			switch {
+			case len(f) == 3 && f[1] == "c":
+				edited = append(edited, f[2])
+			case len(f) == 2:
+				altered = append(altered, f[1])
+			}
 		}
 	}
+	sort.Strings(altered)
+	sort.Strings(edited)
 	return altered, edited
 }
 

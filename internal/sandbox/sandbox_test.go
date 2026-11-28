@@ -41,3 +41,28 @@ func TestHostHidden(t *testing.T) {
 		t.Errorf("host file from inside the sandbox: %q", got)
 	}
 }
+
+// The newest version of each package and architecture stays; files that are
+// not apt's name_version_arch.deb are left alone.
+func TestPruneArchives(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{
+		"gcc-14_14.2.0-19_amd64.deb", "gcc-14_14.2.0-20_amd64.deb",
+		"libc6_2.41-12_amd64.deb", "libc6_2.41-12_i386.deb",
+		"tzdata_2025b-4+deb13u1_all.deb", "tzdata_2025b-4_all.deb",
+		"bash_1%3a5.2-1_amd64.deb", "bash_5.3-1_amd64.deb", // the epoch wins
+		"lock", "odd.deb",
+	} {
+		os.WriteFile(filepath.Join(dir, f), nil, 0o644)
+	}
+	pruneArchives(dir)
+	es, _ := os.ReadDir(dir)
+	var got []string
+	for _, e := range es {
+		got = append(got, e.Name())
+	}
+	want := "bash_1%3a5.2-1_amd64.deb gcc-14_14.2.0-20_amd64.deb libc6_2.41-12_amd64.deb libc6_2.41-12_i386.deb lock odd.deb tzdata_2025b-4+deb13u1_all.deb"
+	if strings.Join(got, " ") != want {
+		t.Errorf("kept %v\nwant %s", got, want)
+	}
+}

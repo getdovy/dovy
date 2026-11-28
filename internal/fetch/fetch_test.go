@@ -57,6 +57,28 @@ func TestGet(t *testing.T) {
 	}
 }
 
+// A server that sends no Content-Length: the size from the index stands in.
+func TestGetSizedProgress(t *testing.T) {
+	body := strings.Repeat("x", 4096)
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body[:2048]))
+		w.(http.Flusher).Flush() // chunked: no Content-Length
+		w.Write([]byte(body[2048:]))
+	}))
+	defer srv.Close()
+	Client = srv.Client()
+	h := sha256.Sum256([]byte(body))
+	var totals []int64
+	Progress = func(_ string, _, total int64) { totals = append(totals, total) }
+	defer func() { Progress = nil }()
+	if _, err := GetSized(srv.URL+"/f", hex.EncodeToString(h[:]), 4096, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if len(totals) == 0 || totals[len(totals)-1] != 4096 {
+		t.Errorf("totals %v, want 4096", totals)
+	}
+}
+
 func TestStall(t *testing.T) {
 	stop := make(chan struct{})
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

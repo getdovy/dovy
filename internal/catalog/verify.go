@@ -166,18 +166,31 @@ type Changes struct {
 	Updated        []Change
 }
 
-func tags(parent, url string) ([]string, error) {
+// tags lists the remote's releases, newest first, with each tag object's id.
+func tags(parent, url string) ([]string, map[string]string, error) {
 	out, err := git(parent, "ls-remote", "--tags", "--refs", url, "catalog-*")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var ts []string
+	ids := map[string]string{}
 	for _, l := range strings.Split(out, "\n") {
 		if f := strings.Fields(l); len(f) == 2 {
-			ts = append(ts, strings.TrimPrefix(f[1], "refs/tags/"))
+			t := strings.TrimPrefix(f[1], "refs/tags/")
+			ts, ids[t] = append(ts, t), f[0]
 		}
 	}
-	return newestFirst(ts), nil
+	return newestFirst(ts), ids, nil
+}
+
+// current reports whether dir already holds tag, as the same tag object, and
+// passes Verify: nothing would be fetched that is not already here.
+func current(dir, tag, id string, signers []byte) bool {
+	if have, err := Tag(dir); err != nil || have != tag {
+		return false
+	}
+	got, err := git(dir, "rev-parse", "refs/tags/"+tag)
+	return err == nil && strings.TrimSpace(got) == id && Verify(dir, signers) == nil
 }
 
 func newestFirst(names []string) []string {
@@ -219,12 +232,15 @@ func Update(dir, url string, signers []byte) (Changes, error) {
 	if err := os.MkdirAll(parent, 0o755); err != nil {
 		return Changes{}, err
 	}
-	ts, err := tags(parent, url)
+	ts, ids, err := tags(parent, url)
 	if err != nil {
 		return Changes{}, err
 	}
 	if len(ts) == 0 {
 		return Changes{}, errors.New("no catalog release found")
+	}
+	if current(dir, ts[0], ids[ts[0]], signers) { // the newest release, already here
+		return Changes{Tag: ts[0]}, nil
 	}
 	var c Changes
 	for _, t := range ts {

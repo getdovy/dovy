@@ -80,7 +80,7 @@ func TestLiveNoTerminal(t *testing.T) {
 	if b.Len() != 0 {
 		t.Errorf("drew %q", b.String())
 	}
-	if e := l.Elapsed(); e != "0s" {
-		t.Errorf("elapsed %s", e)
+	if d := l.Since(); d < 100*time.Millisecond || d > time.Second {
+		t.Errorf("since %s", d)
 	}
 }

@@ -125,3 +125,48 @@ func TestBytes(t *testing.T) {
 		}
 	}
 }
+
+// On a terminal, long text continues under its column; elsewhere lines stay whole.
+func TestWrap(t *testing.T) {
+	var b bytes.Buffer
+	u := &UI{Out: &b, Width: 40, Wrap: true}
+	u.Say(Dim, "Kept:", "edited config files: /etc/default/scx, /etc/modprobe.d/x.conf (8.5)")
+	u.Pairs("", "Notices", []Pair{{"gh", "vendor check failed, kept as is: no route to host"}})
+	u.Grid("Results", [4]string{"Recipe", "Version", "Status", "Description"}, [][4]string{{"gh", "2.1", "installed", "GitHub CLI, from GitHub's own repository"}})
+	want := `  Kept:        edited config files:
+               /etc/default/scx,
+               /etc/modprobe.d/x.conf
+               (8.5)
+`
+	if !strings.HasPrefix(b.String(), want) {
+		t.Errorf("Say:\n%s", b.String())
+	}
+	if !strings.Contains(b.String(), "  gh  vendor check failed, kept as is:\n      no route to host\n") {
+		t.Errorf("Pairs:\n%s", b.String())
+	}
+	if !strings.Contains(b.String(), "  gh      2.1      installed  GitHub ...\n") {
+		t.Errorf("Grid:\n%s", b.String())
+	}
+	for _, l := range strings.Split(b.String(), "\n") {
+		if width(l) > 40 {
+			t.Errorf("%d columns: %q", width(l), l)
+		}
+	}
+	b.Reset()
+	(&UI{Out: &b, Width: 40}).Say(Dim, "Kept:", "edited config files: /etc/default/scx, /etc/modprobe.d/x.conf (8.5)")
+	if strings.Count(b.String(), "\n") != 1 {
+		t.Errorf("wrapped without a terminal: %q", b.String())
+	}
+}
+
+// A table taller than the terminal shows its header again under the last row.
+func TestGridTallHeader(t *testing.T) {
+	rows := [][4]string{{"a", "1", "installed", ""}, {"b", "1", "installed", ""}, {"c", "1", "installed", ""}}
+	for height, want := range map[int]int{0: 1, 4: 2, 10: 1} {
+		var b bytes.Buffer
+		(&UI{Out: &b, Width: 60, Wrap: height > 0, Height: height}).Grid("Installed (3)", [4]string{"Recipe", "Version", "Status", "Note"}, rows)
+		if got := strings.Count(b.String(), "Recipe  Version"); got != want {
+			t.Errorf("height %d: %d headers, want %d:\n%s", height, got, want, b.String())
+		}
+	}
+}
