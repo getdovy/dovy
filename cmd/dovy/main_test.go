@@ -103,8 +103,8 @@ func TestCommands(t *testing.T) {
 		want []string
 	}{
 		{"list --all", exitOK, []string{"Catalog (4)", "firefox", "packages.mozilla.org repository", "update 1.0.0.85", "orphaned"}},
-		{"list", exitOK, []string{"Installed (2)", "update 1.0.0.85", "Updates: dovy upgrade", "dovy list --all"}},
-		{"list --updates", exitOK, []string{"Updates (1)", "steam", "Apply: dovy upgrade"}},
+		{"list", exitOK, []string{"Installed (2)", "update 1.0.0.85"}},
+		{"list --updates", exitOK, []string{"Updates (1)", "steam"}},
 		{"list --orphaned", exitOK, []string{"Orphaned (1)", "yad", "dropped from the catalog"}},
 		{"list --installed", exitOK, []string{"Installed (2)"}},
 		{"search STEAM", exitOK, []string{"1 result", "Valve's Steam client"}},
@@ -129,6 +129,23 @@ func TestCommands(t *testing.T) {
 			}
 		}
 	}
+
+	// Hints under a list are for people: none in a pipe, where scripts read
+	// every line after the header as a row; on a terminal, they are there.
+	for _, c := range []struct{ args, hint string }{
+		{"list", "dovy list --all"}, {"list", "Updates: dovy upgrade"}, {"list --updates", "Apply: dovy upgrade"},
+		{"list --orphaned", "Remove: dovy remove <recipe>"},
+	} {
+		for _, tty := range []bool{false, true} {
+			b.Reset()
+			a.out.Wrap = tty
+			run(strings.Fields(c.args), a, 1000)
+			if strings.Contains(b.String(), c.hint) != tty {
+				t.Errorf("dovy %s on a terminal=%v: hint %q shown=%v\n%s", c.args, tty, c.hint, !tty, b)
+			}
+		}
+	}
+	a.out.Wrap = false
 
 	// update to v2, then a tampered file is refused.
 	b.Reset()

@@ -346,7 +346,9 @@ func (a *app) list(args []string) int {
 		}
 		hints = append(hints, "More: dovy search <word>, or the whole catalog: dovy list --all")
 	}
-	if len(hints) > 0 {
+	// Hints are for people: on a terminal only. A script reading the list
+	// (awk over its rows) gets the table and nothing after it.
+	if len(hints) > 0 && a.out.Wrap {
 		a.out.Blank()
 		for _, h := range hints {
 			fmt.Fprintln(a.out.Out, a.out.Paint(ui.Dim, h))
