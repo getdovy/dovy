@@ -4,6 +4,7 @@ package build
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,20 @@ func CacheDir() (string, error) {
 }
 
 func Recipe(r *catalog.Recipe, release int, cache string) (string, error) {
+	if !Sourced(r) {
+		return recipe(r, release, cache)
+	}
+	beginPhases()
+	d, err := recipe(r, release, cache)
+	if err == nil {
+		endPhases(cache, r.Name)
+	} else {
+		setPhase("")
+	}
+	return d, err
+}
+
+func recipe(r *catalog.Recipe, release int, cache string) (string, error) {
 	work := filepath.Join(cache, "build", r.Name)
 	if err := sandbox.Remove(work); err != nil {
 		return "", err
@@ -183,6 +198,13 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 			return "", err
 		}
 	}
+	if field(fields, "Installed-Size") == "" { // optional; some vendors leave it out
+		n, err := installedSize(raw)
+		if err != nil {
+			return "", err
+		}
+		fields += fmt.Sprintf("Installed-Size: %d\n", n)
+	}
 	if err := os.WriteFile(ctl, []byte(fields), 0o644); err != nil {
 		return "", err
 	}
@@ -209,7 +231,8 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 		return "", err
 	}
 	d := filepath.Join(out, fmt.Sprintf("%s_%s_%s.deb", pkg, version, arch))
-	if b, err := exec.Command("dpkg-deb", "--root-owner-group", "-b", raw, d).CombinedOutput(); err != nil {
+	// zstd, as deb.Build: a repack of a 15 MB vendor .deb took 7 s with xz.
+	if b, err := exec.Command("dpkg-deb", "--root-owner-group", "-Zzstd", "-b", raw, d).CombinedOutput(); err != nil {
 		return "", fmt.Errorf("dpkg-deb -b: %s", strings.TrimSpace(string(b)))
 	}
 	return d, nil
@@ -313,6 +336,33 @@ func merge(control, name string, names []string) string {
 		b.WriteString(name + ": " + strings.Join(names, ", ") + "\n")
 	}
 	return b.String()
+}
+
+// installedSize is Installed-Size in KiB, counted as dpkg-gencontrol does: each
+// file rounded up to a KiB, each directory and link one KiB; DEBIAN is not
+// installed.
+func installedSize(root string) (int64, error) {
+	var kib int64
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case p == root:
+			return nil
+		case p == filepath.Join(root, "DEBIAN"):
+			return filepath.SkipDir
+		case d.Type().IsRegular():
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			kib += (fi.Size() + 1023) / 1024
+		default:
+			kib++
+		}
+		return nil
+	})
+	return kib, err
 }
 
 func field(control, name string) string {

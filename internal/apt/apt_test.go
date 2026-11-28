@@ -108,12 +108,12 @@ func TestStatus(t *testing.T) {
 
 func TestParseFetch(t *testing.T) {
 	cases := map[string]Fetch{
-		"Get:1 http://deb.debian.org/debian trixie/main amd64 ripgrep amd64 14.1.1-1+b4 [1434 kB]": {"Get", "ripgrep 14.1.1-1+b4", "1434 kB", true},
-		"Hit:1 http://deb.debian.org/debian trixie InRelease":                                      {"Hit", "http://deb.debian.org/debian trixie InRelease", "", false},
-		"Get:2 file:/var/lib/dovy/repo ./ Release [236 B]":                                         {"Get", "file:/var/lib/dovy/repo ./ Release", "236 B", false},
-		"Get:4 http://deb.debian.org/debian trixie/main amd64 Packages [9670 kB]":                  {"Get", "http://deb.debian.org/debian trixie/main amd64 Packages", "9670 kB", false},
-		"Get:1 /tmp/dovy-cli-tools_1-1~dovy13_all.deb dovy-cli-tools all 1-1~dovy13 [684 B]":       {"Get", "dovy-cli-tools 1-1~dovy13", "684 B", true},
-		"Get:9 file:/var/lib/dovy/repo ./ pfetch 3.1.1-1~dovy13 [1212 kB]":                         {"Get", "pfetch 3.1.1-1~dovy13", "1212 kB", true},
+		"Get:1 http://deb.debian.org/debian trixie/main amd64 ripgrep amd64 14.1.1-1+b4 [1434 kB]": {"Get", "ripgrep 14.1.1-1+b4", "1434 kB", true, false},
+		"Hit:1 http://deb.debian.org/debian trixie InRelease":                                      {"Hit", "http://deb.debian.org/debian trixie InRelease", "", false, false},
+		"Get:2 file:/var/lib/dovy/repo ./ Release [236 B]":                                         {"Get", "file:/var/lib/dovy/repo ./ Release", "236 B", false, true},
+		"Get:4 http://deb.debian.org/debian trixie/main amd64 Packages [9670 kB]":                  {"Get", "http://deb.debian.org/debian trixie/main amd64 Packages", "9670 kB", false, false},
+		"Get:1 /tmp/dovy-cli-tools_1-1~dovy13_all.deb dovy-cli-tools all 1-1~dovy13 [684 B]":       {"Get", "dovy-cli-tools 1-1~dovy13", "684 B", true, true},
+		"Get:9 file:/var/lib/dovy/repo ./ pfetch 3.1.1-1~dovy13 [1212 kB]":                         {"Get", "pfetch 3.1.1-1~dovy13", "1212 kB", true, true},
 	}
 	for l, want := range cases {
 		if f, ok := ParseFetch(l); !ok || f != want {

@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,7 +48,7 @@ func box(cache, name string) (*sandbox.Box, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	b := &sandbox.Box{Dir: filepath.Join(cache, "sandbox"), Codename: codename, Log: f}
+	b := &sandbox.Box{Dir: filepath.Join(cache, "sandbox"), Codename: codename, Log: f, Phase: setPhase}
 	if Refresh {
 		Refresh = false
 		if err := b.Reset(); err != nil {
@@ -312,9 +313,49 @@ func sourceFiles(url, sum, cache, work string) ([]string, error) {
 	return ids, nil
 }
 
-// ParseDsc also reads a signed .dsc, through its armour.
+// ParseDsc also reads a signed .dsc, through its armour: file name -> sha256.
 func ParseDsc(dsc string) (map[string]string, error) {
+	list, err := parseDsc(dsc)
+	if err != nil {
+		return nil, err
+	}
 	files := map[string]string{}
+	for _, f := range list {
+		files[f.Name] = f.SHA256
+	}
+	return files, nil
+}
+
+// DscFile is a file a .dsc lists.
+type DscFile struct {
+	Name, URL, SHA256 string
+	Size              int64
+}
+
+// DscFiles fetches a testing-rebuild's .dsc (a few KB, checked by its sha256)
+// and returns the files it lists, beside it on the same server.
+func DscFiles(r *catalog.Recipe, cache string) ([]DscFile, error) {
+	s := r.Sources[0]
+	p, err := fetch.Get(s.URL, s.SHA256, filepath.Join(cache, "sources"))
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	list, err := parseDsc(string(b))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path.Base(s.URL), err)
+	}
+	for i := range list {
+		list[i].URL = s.URL[:strings.LastIndex(s.URL, "/")+1] + list[i].Name
+	}
+	return list, nil
+}
+
+func parseDsc(dsc string) ([]DscFile, error) {
+	var files []DscFile
 	in := false
 	s := bufio.NewScanner(strings.NewReader(dsc))
 	for s.Scan() {
@@ -330,7 +371,11 @@ func ParseDsc(dsc string) (map[string]string, error) {
 			if _, err := hex.DecodeString(f[0]); err != nil {
 				return nil, fmt.Errorf("bad sha256 %q", f[0])
 			}
-			files[f[2]] = f[0]
+			size, err := strconv.ParseInt(f[1], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bad size %q", f[1])
+			}
+			files = append(files, DscFile{Name: f[2], SHA256: f[0], Size: size})
 		default:
 			in = false
 		}

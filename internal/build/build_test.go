@@ -156,6 +156,19 @@ func TestVendor(t *testing.T) {
 	}
 }
 
+func TestInstalledSize(t *testing.T) {
+	root := t.TempDir()
+	for p, n := range map[string]int{"DEBIAN/control": 5000, "usr/bin/op": 3000, "usr/share/doc/op/copyright": 10} {
+		os.MkdirAll(filepath.Join(root, filepath.Dir(p)), 0o755)
+		os.WriteFile(filepath.Join(root, p), make([]byte, n), 0o644)
+	}
+	os.Symlink("op", filepath.Join(root, "usr/bin/1password"))
+	// op 3 KiB + copyright 1 KiB + usr, usr/bin, usr/share, usr/share/doc, usr/share/doc/op + the link
+	if n, err := installedSize(root); err != nil || n != 3+1+5+1 {
+		t.Errorf("got %d, %v; want 10", n, err)
+	}
+}
+
 func TestParseDsc(t *testing.T) {
 	dsc := `-----BEGIN PGP SIGNED MESSAGE-----
 
@@ -170,6 +183,10 @@ Files:
 	f, err := ParseDsc(dsc)
 	if err != nil || len(f) != 2 || f["btop_1.4.7-1.debian.tar.xz"] != "229fa7b992773d61e26deb5753513b4fd4b2a9446537e9c5bf2f2b2076f227ea" {
 		t.Fatalf("got %v, %v", f, err)
+	}
+	list, err := parseDsc(dsc)
+	if err != nil || len(list) != 2 || list[0].Size != 1279763 || list[1].Size != 7316 || list[0].Name != "btop_1.4.7.orig.tar.gz" {
+		t.Errorf("sizes: %+v, %v", list, err)
 	}
 	for _, bad := range []string{
 		"Checksums-Sha256:\n 23d182c4efd5836f1a3cdd20004e72d09ee06b26ff9edf762b586063f7a73dd3 1 ../x\n",

@@ -222,6 +222,7 @@ type Fetch struct {
 	Text    string // "name version" for a package, else the index
 	Size    string // "1434 kB"
 	Package bool
+	Local   bool // from a file on this machine (dovy's repository, a .deb): nothing is downloaded
 }
 
 var arches = map[string]bool{"amd64": true, "all": true, "i386": true}
@@ -251,6 +252,7 @@ func ParseFetch(l string) (Fetch, bool) {
 		return Fetch{}, false
 	}
 	fe := Fetch{Kind: m[1], Text: m[2], Size: m[3]}
+	fe.Local = strings.HasPrefix(m[2], "file:") || strings.HasPrefix(m[2], "/")
 	// Versions start with a digit, index names never do.
 	f := strings.Fields(m[2])
 	if n := len(f); m[1] == "Get" && n >= 3 && f[n-1][0] >= '0' && f[n-1][0] <= '9' {
