@@ -179,6 +179,9 @@ func control(r *catalog.Recipe, version string, size int64, depends []string) st
 	if r.Release != "" {
 		rel += "X-Dovy-Release: " + r.Release + "\n"
 	}
+	if h := r.SetupHash(); h != "" {
+		rel += "X-Dovy-Setup: " + h + "\n"
+	}
 	field := "X-Dovy-Recipe"
 	if r.Kind == capability.Kind {
 		rel += "X-Dovy-Content: " + ContentHash(r) + "\n"

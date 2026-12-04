@@ -598,8 +598,8 @@ func notInstalled(pkg string) bool {
 	return !strings.HasPrefix(string(out), "ii")
 }
 
-// userNotices: packages that need a reboot, and recipes' per-user steps.
-func userNotices(rs []*catalog.Recipe, versions map[string]string) []ui.Pair {
+// rebootNotice: the packages of this run that need a reboot.
+func rebootNotice(versions map[string]string) []ui.Pair {
 	var out []ui.Pair
 	if b, err := os.ReadFile("/run/reboot-required.pkgs"); err == nil {
 		var reboot []string
@@ -612,16 +612,23 @@ func userNotices(rs []*catalog.Recipe, versions map[string]string) []ui.Pair {
 			out = append(out, ui.Pair{Item: "reboot", Reason: "required by " + strings.Join(reboot, ", ")})
 		}
 	}
+	return out
+}
+
+// setupSteps: what each recipe asks its users to run, one row per line,
+// the recipe named on its first.
+func setupSteps(rs []*catalog.Recipe) []ui.Pair {
+	var out []ui.Pair
 	for _, r := range rs {
 		if r.UserNotes == "" {
 			continue
 		}
 		for i, l := range strings.Split(strings.TrimSpace(r.UserNotes), "\n") {
+			item := ""
 			if i == 0 {
-				out = append(out, ui.Pair{Item: r.Name, Reason: "once per user: " + l})
-			} else {
-				out = append(out, ui.Pair{Reason: l})
+				item = r.Name
 			}
+			out = append(out, ui.Pair{Item: item, Reason: l})
 		}
 	}
 	return out

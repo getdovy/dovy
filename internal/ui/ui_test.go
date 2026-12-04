@@ -170,3 +170,13 @@ func TestGridTallHeader(t *testing.T) {
 		}
 	}
 }
+
+// Commands are never wrapped: a line break inside one breaks it when pasted.
+func TestCommandsNotWrapped(t *testing.T) {
+	var b bytes.Buffer
+	cmd := `grep -qxF 'command -v fzf >/dev/null && eval "$(fzf --bash)"' ~/.bashrc || echo 'x' >> ~/.bashrc`
+	(&UI{Out: &b, Width: 40, Wrap: true}).Commands("", "Setup", []Pair{{"fzf", cmd}, {"", "second line"}})
+	if !strings.Contains(b.String(), "  fzf  "+cmd+"\n") || !strings.Contains(b.String(), "       second line\n") {
+		t.Errorf("got:\n%s", b.String())
+	}
+}

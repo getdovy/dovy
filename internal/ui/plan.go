@@ -71,6 +71,20 @@ func (u *UI) Pairs(color, title string, rows []Pair) {
 	u.Blank()
 }
 
+// Commands is Pairs for commands to copy: never wrapped, since a line break
+// inside a command breaks it when pasted; the terminal folds a long one.
+func (u *UI) Commands(color, title string, rows []Pair) {
+	u.Rule(color, title)
+	w := 0
+	for _, r := range rows {
+		w = max(w, width(r.Item))
+	}
+	for _, r := range rows {
+		u.line(indent + pad(r.Item, w) + "  " + r.Reason)
+	}
+	u.Blank()
+}
+
 func (u *UI) Summary(counts []Count, totals []Pair) {
 	u.Rule("", "Summary")
 	for _, c := range counts {

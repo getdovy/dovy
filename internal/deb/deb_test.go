@@ -234,3 +234,16 @@ func TestVersionLocal(t *testing.T) {
 		t.Errorf("got %s", v)
 	}
 }
+
+// The setup steps' fingerprint is stamped, so an upgrade can tell they changed.
+func TestControlSetup(t *testing.T) {
+	r := &catalog.Recipe{Name: "fzf", Kind: catalog.UpstreamBinary, Version: "0.75.0", Maintainer: "m", Description: "d",
+		UserNotes: "echo hi"}
+	if got := Control(r, "0.75.0-1~dovy13", 1); !strings.Contains(got, "X-Dovy-Setup: "+r.SetupHash()+"\n") {
+		t.Errorf("no X-Dovy-Setup:\n%s", got)
+	}
+	r.UserNotes = ""
+	if got := Control(r, "0.75.0-1~dovy13", 1); strings.Contains(got, "X-Dovy-Setup") {
+		t.Errorf("X-Dovy-Setup without setup steps:\n%s", got)
+	}
+}

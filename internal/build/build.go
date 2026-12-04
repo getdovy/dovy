@@ -190,6 +190,9 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 	if r.Release != "" {
 		fields += "X-Dovy-Release: " + r.Release + "\n"
 	}
+	if h := r.SetupHash(); h != "" && want != "" { // the recipe's own package
+		fields += "X-Dovy-Setup: " + h + "\n"
+	}
 	if want != "" {
 		if err := writePin(r, raw); err != nil {
 			return "", err
