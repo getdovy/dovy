@@ -99,6 +99,9 @@ func Build(r *catalog.Recipe, version, stage, out string) (string, error) {
 }
 
 func BuildWith(r *catalog.Recipe, version, stage, out string, depends []string) (string, error) {
+	if err := WriteShell(r, stage); err != nil {
+		return "", err
+	}
 	size, err := installedSize(stage)
 	if err != nil {
 		return "", err

@@ -84,6 +84,9 @@ type Recipe struct {
 	Network     string   `toml:"network"`
 	Successor   string   `toml:"successor"`
 	UserNotes   string   `toml:"user-notes"`
+	// Shell: shell name -> what an interactive shell runs to use the
+	// recipe's programs; its package installs it as a file (deb.ShellPath).
+	Shell map[string]string `toml:"shell"`
 
 	Sources       []Source          `toml:"source"`
 	Install       map[string]string `toml:"install"`
@@ -143,6 +146,9 @@ func (r *Recipe) Package() string {
 }
 
 func (r *Recipe) Rev() int { return max(r.Revision, 1) }
+
+// Shells a recipe's [shell] can name.
+var Shells = []string{"bash", "zsh", "fish"}
 
 // SetupHash fingerprints the recipe's setup steps (user-notes), stamped as
 // X-Dovy-Setup in its package: an upgrade shows the steps again only when
@@ -325,6 +331,13 @@ func check(r *Recipe) []string {
 	for _, k := range sorted(r.Scripts) {
 		if !scriptNames[k] {
 			add("scripts: unknown script %q", k)
+		}
+	}
+	for _, k := range sorted(r.Shell) {
+		if !contains(Shells, k) {
+			add("shell: unknown shell %q (%s)", k, strings.Join(Shells, ", "))
+		} else if strings.TrimSpace(r.Shell[k]) == "" {
+			add("shell: %s is empty", k)
 		}
 	}
 	for _, k := range []string{"config", "templates"} {

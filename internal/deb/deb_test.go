@@ -247,3 +247,34 @@ func TestControlSetup(t *testing.T) {
 		t.Errorf("X-Dovy-Setup without setup steps:\n%s", got)
 	}
 }
+
+// A recipe's [shell] parts are files of its package: bash and zsh under
+// dovy's folder, fish where fish finds them itself.
+func TestShellFiles(t *testing.T) {
+	r := &catalog.Recipe{Name: "fzf", Kind: catalog.Setup, Version: "1", Maintainer: "m", Description: "d", Debian: []int{13},
+		Shell: map[string]string{"bash": `eval "$(fzf --bash)"`, "fish": "fzf --fish | source"}}
+	stage, out := t.TempDir(), t.TempDir()
+	d, err := Build(r, "1-1~dovy13", stage, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	list, err := exec.Command("dpkg-deb", "-c", d).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"./usr/share/dovy/shell/bash/fzf.bash", "./usr/share/fish/vendor_conf.d/dovy-fzf.fish"} {
+		if !strings.Contains(string(list), p) {
+			t.Errorf("package lacks %s:\n%s", p, list)
+		}
+	}
+	if strings.Contains(string(list), "/zsh/") {
+		t.Error("a zsh part without a zsh entry")
+	}
+	b, _ := os.ReadFile(filepath.Join(stage, "usr/share/dovy/shell/bash/fzf.bash"))
+	if !strings.HasSuffix(string(b), "\neval \"$(fzf --bash)\"\n") {
+		t.Errorf("bash part: %q", b)
+	}
+	if LoaderPath("zsh") != "/usr/share/dovy/shell/init.zsh" || LoaderPath("fish") != "" {
+		t.Error("loader paths")
+	}
+}
