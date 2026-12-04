@@ -2,6 +2,8 @@
 package catalog
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -141,6 +143,18 @@ func (r *Recipe) Package() string {
 }
 
 func (r *Recipe) Rev() int { return max(r.Revision, 1) }
+
+// SetupHash fingerprints the recipe's setup steps (user-notes), stamped as
+// X-Dovy-Setup in its package: an upgrade shows the steps again only when
+// they changed. "" when it has none.
+func (r *Recipe) SetupHash() string {
+	notes := strings.TrimSpace(r.UserNotes)
+	if notes == "" {
+		return ""
+	}
+	h := sha256.Sum256([]byte(notes))
+	return hex.EncodeToString(h[:])[:16]
+}
 
 // Needs includes implied capabilities: backports by `backports = true`, i386 by any :i386 package.
 func (r *Recipe) Needs() []string {

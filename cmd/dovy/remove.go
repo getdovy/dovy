@@ -20,23 +20,24 @@ import (
 
 type pkgInfo struct {
 	Version, Recipe, Capability, Content, Replaced string
-	Size                                           int64 // bytes
+	Setup                                          string // X-Dovy-Setup: its recipe's setup steps when built
+	Size                                           int64  // bytes
 }
 
 // dpkgInstalled lists installed packages with dovy's field.
 func dpkgInstalled() (map[string]pkgInfo, error) {
-	out, err := exec.Command("dpkg-query", "-W", "-f", "${binary:Package}\t${Version}\t${Installed-Size}\t${X-Dovy-Recipe}\t${X-Dovy-Capability}\t${X-Dovy-Content}\t${X-Dovy-Replaced}\t${db:Status-Abbrev}\n").Output()
+	out, err := exec.Command("dpkg-query", "-W", "-f", "${binary:Package}\t${Version}\t${Installed-Size}\t${X-Dovy-Recipe}\t${X-Dovy-Capability}\t${X-Dovy-Content}\t${X-Dovy-Replaced}\t${X-Dovy-Setup}\t${db:Status-Abbrev}\n").Output()
 	if err != nil {
 		return nil, fmt.Errorf("dpkg-query: %w", err)
 	}
 	m := map[string]pkgInfo{}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\t")
-		if len(f) != 8 || !strings.HasPrefix(f[7], "ii") {
+		if len(f) != 9 || !strings.HasPrefix(f[8], "ii") {
 			continue
 		}
 		kib, _ := strconv.ParseInt(f[2], 10, 64)
-		m[f[0]] = pkgInfo{f[1], f[3], f[4], f[5], f[6], kib * 1024}
+		m[f[0]] = pkgInfo{Version: f[1], Recipe: f[3], Capability: f[4], Content: f[5], Replaced: f[6], Setup: f[7], Size: kib * 1024}
 	}
 	return m, nil
 }
@@ -265,7 +266,7 @@ func (a *app) remove(names []string) int {
 		}
 	}
 	if len(notes) > 0 {
-		t.notices = append(t.notices, ui.Pair{Item: "per-user steps", Reason: "those done for " + strings.Join(notes, ", ") + " are not undone; they do nothing now"})
+		t.notices = append(t.notices, ui.Pair{Item: "setup", Reason: "what was done for " + strings.Join(notes, ", ") + " is not undone; it does nothing now"})
 	}
 	code = a.run(t)
 	if code == exitOK {

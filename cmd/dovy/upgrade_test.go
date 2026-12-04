@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/getdovy/dovy/internal/apt"
+	"github.com/getdovy/dovy/internal/catalog"
 )
 
 func TestUpgradeRequests(t *testing.T) {
@@ -40,5 +41,26 @@ func TestRecipePackages(t *testing.T) {
 		if m["kernel-dovy"] != "kernel-dovy" || m["zram"] != "dovy-zram" || len(m) != 2 {
 			t.Fatalf("got %v", m)
 		}
+	}
+}
+
+// Setup steps come back on upgrade only when they changed, or when the
+// installed package predates the fingerprint.
+func TestSetupChanged(t *testing.T) {
+	r := &catalog.Recipe{UserNotes: "echo hi"}
+	if !setupChanged(r, pkgInfo{}) {
+		t.Error("a package without X-Dovy-Setup: not shown")
+	}
+	if setupChanged(r, pkgInfo{Setup: r.SetupHash()}) {
+		t.Error("unchanged steps: shown again")
+	}
+	if !setupChanged(r, pkgInfo{Setup: (&catalog.Recipe{UserNotes: "echo old"}).SetupHash()}) {
+		t.Error("changed steps: not shown")
+	}
+	if setupChanged(&catalog.Recipe{}, pkgInfo{}) {
+		t.Error("a recipe without steps: shown")
+	}
+	if h := r.SetupHash(); h != (&catalog.Recipe{UserNotes: "  echo hi\n"}).SetupHash() || len(h) != 16 {
+		t.Errorf("hash %q depends on surrounding space or has the wrong length", h)
 	}
 }

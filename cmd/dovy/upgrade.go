@@ -69,6 +69,9 @@ func (a *app) upgrade() int {
 		t.names = append(t.names, r.Name)
 		t.build = append(t.build, x)
 		t.versions[r.Package()] = deb.Version(r, release)
+		if setupChanged(r, inst[byRecipe[r.Name]]) {
+			t.notes = append(t.notes, r)
+		}
 	}
 	// dovy first, alone: the new dovy plans the rest after a restart.
 	if r := rs["dovy"]; r != nil && byRecipe["dovy"] != "" && supports(r, release) &&
@@ -219,6 +222,13 @@ func (a *app) upgrade() int {
 		return exitOK
 	}
 	return a.run(t)
+}
+
+// setupChanged: an upgrade shows a recipe's setup steps when they are not
+// the ones its installed package was built with (new to the user, or
+// changed); a package built before X-Dovy-Setup shows them once.
+func setupChanged(r *catalog.Recipe, installed pkgInfo) bool {
+	return r.SetupHash() != "" && installed.Setup != r.SetupHash()
 }
 
 // distUpgrade never removes dovy's own packages.
