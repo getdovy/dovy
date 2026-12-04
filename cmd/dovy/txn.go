@@ -54,7 +54,7 @@ type txn struct {
 	system    []ui.Pair                            // System changes
 	kept      []ui.Pair                            // Kept
 	keepFor   func(gone map[string]bool) []ui.Pair // Kept, once apt's plan is known
-	notes     []*catalog.Recipe                    // per-user steps after install
+	notes     []*catalog.Recipe                    // recipes whose setup steps are shown after install
 	prebuilt  map[string]string                    // recipe -> .deb already built (vendor .debs, repacks)
 	parts     map[string]string                    // package -> .deb of a recipe with several, installed as dependencies (ADR 0018)
 	restored  map[string]string                    // replaced packages coming back -> mark (ADR 0016)
@@ -1026,17 +1026,21 @@ func (a *app) run(t *txn) int {
 	clear()
 	t.dropBuilt(debs...)
 	a.pruneCache()
-	// One Notices section: what needs the user, most urgent first.
+	// Notices: what needs attention, most urgent first. Setup: the commands
+	// recipes ask their users to run, last, where they are copied from.
 	var notes []ui.Pair
 	for _, w := range t.warnings {
 		notes = append(notes, ui.Pair{Item: "warning", Reason: w})
 	}
 	notes = append(notes, t.sbNotes...)
-	notes = append(notes, userNotices(t.notes, versions)...)
+	notes = append(notes, rebootNotice(versions)...)
 	notes = append(notes, t.notices...)
 	a.out.Blank()
 	if len(notes) > 0 {
 		a.out.Pairs(ui.Yellow, "Notices", notes) // ends with a blank line
+	}
+	if steps := setupSteps(t.notes); len(steps) > 0 {
+		a.out.Commands(ui.Cyan, "Setup", steps) // ends with a blank line
 	}
 	verb := map[string]string{"install": "installed", "remove": "removed", "upgrade": "upgraded"}[t.verb]
 	if len(t.reinstall) > 0 {

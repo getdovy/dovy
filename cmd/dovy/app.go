@@ -469,7 +469,7 @@ func (a *app) show(args []string) int {
 	a.out.KV("Maintainer", r.Maintainer)
 	if r.UserNotes != "" {
 		a.out.Blank()
-		a.out.Rule("", "Per-user steps")
+		a.out.Rule("", "Setup")
 		for _, l := range strings.Split(strings.TrimSpace(r.UserNotes), "\n") {
 			fmt.Fprintln(a.out.Out, "  "+l)
 		}
