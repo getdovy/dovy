@@ -134,6 +134,24 @@ format. Files must be owned by root and writable by no one else.
 .TP
 .I /etc/apt/sources.list.d/dovy.sources
 apt's source for the local repository.
+.TP
+.I /usr/share/dovy/shell
+What recipes set up in the shell: one file per recipe in
+.I bash/
+and
+.IR zsh/ ,
+installed and removed with it, loaded by
+.I init.bash
+or
+.IR init.zsh .
+A shell loads them with one line in
+.I ~/.bashrc
+or
+.IR ~/.zshrc ,
+which dovy shows when it is missing (and
+.B dovy check
+too). Fish needs none: its parts are in
+.IR /usr/share/fish/vendor_conf.d .
 .SH ENVIRONMENT
 .TP
 .B NO_COLOR
