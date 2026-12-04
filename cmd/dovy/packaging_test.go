@@ -33,3 +33,20 @@ func TestPackagingNamesEveryCommand(t *testing.T) {
 		}
 	}
 }
+
+// The package ships the loaders that the line in ~/.bashrc and ~/.zshrc sources.
+func TestPackagingShipsShellLoaders(t *testing.T) {
+	script, err := os.ReadFile("../../packaging/build-deb.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sh := range []string{"bash", "zsh"} {
+		b, err := os.ReadFile("../../packaging/shell/init." + sh)
+		if err != nil || !strings.Contains(string(b), "/usr/share/dovy/shell/"+sh+"/*."+sh) {
+			t.Errorf("init.%s: %v %q", sh, err, b)
+		}
+		if !strings.Contains(string(script), "packaging/shell/init."+sh) {
+			t.Errorf("build-deb.sh does not install init.%s", sh)
+		}
+	}
+}

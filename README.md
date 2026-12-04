@@ -84,6 +84,10 @@ dovy remove firefox         # plan, confirm, remove
   unprivileged sandbox, into a local repository at `/var/lib/dovy/repo`.
   apt installs them like any other package.
 - dovy runs as your user and asks for `sudo` only when it needs root.
+- What a recipe sets up in the shell (fzf's keys, starship's prompt…) is a
+  file of its package, removed with it. Bash and zsh load these files
+  through one line in `~/.bashrc` or `~/.zshrc`, which dovy shows once
+  when it is missing; fish loads them by itself.
 
 ## Removing dovy
 

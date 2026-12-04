@@ -301,3 +301,16 @@ func TestBundlePackages(t *testing.T) {
 		t.Errorf("packages without members: %v", err)
 	}
 }
+
+func TestCheckShell(t *testing.T) {
+	r := &Recipe{Shell: map[string]string{"bash": `eval "$(fzf --bash)"`, "zsh": " ", "tcsh": "x"}}
+	got := strings.Join(check(r), "\n")
+	for _, want := range []string{`shell: unknown shell "tcsh"`, "shell: zsh is empty"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("lacks %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "shell: bash") {
+		t.Errorf("bash refused:\n%s", got)
+	}
+}

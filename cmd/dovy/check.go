@@ -91,6 +91,11 @@ func (a *app) check() int {
 	} else {
 		ok("no duplicate apt sources")
 	}
+	// Not a problem: the shell runs, without what dovy's recipes set up in it.
+	for _, sh := range shellNotes() {
+		a.out.Say(ui.Dim, "Note:", sh+" does not load dovy's shell setup; to load it:")
+		a.out.Raw(loaderLine(sh))
+	}
 
 	if rs != nil {
 		release, _ := deb.Release("/etc/os-release")

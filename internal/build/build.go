@@ -194,6 +194,9 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 		fields += "X-Dovy-Setup: " + h + "\n"
 	}
 	if want != "" {
+		if err := deb.WriteShell(r, raw); err != nil {
+			return "", err
+		}
 		if err := writePin(r, raw); err != nil {
 			return "", err
 		}

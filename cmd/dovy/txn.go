@@ -1039,7 +1039,7 @@ func (a *app) run(t *txn) int {
 	if len(notes) > 0 {
 		a.out.Pairs(ui.Yellow, "Notices", notes) // ends with a blank line
 	}
-	if steps := setupSteps(t.notes); len(steps) > 0 {
+	if steps := append(shellSteps(t.build, t.actions), setupSteps(t.notes)...); len(steps) > 0 {
 		a.out.Commands(ui.Cyan, "Setup", steps) // ends with a blank line
 	}
 	verb := map[string]string{"install": "installed", "remove": "removed", "upgrade": "upgraded"}[t.verb]
