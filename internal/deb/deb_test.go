@@ -136,6 +136,64 @@ func TestSetup(t *testing.T) {
 	}
 }
 
+// Every file a build puts under /etc is a conffile, so dpkg keeps a user's
+// edits (sway's /etc/sway/config came from its build.sh and was overwritten
+// on every install); links are not, nor is dovy's own apt pin.
+func TestBuiltConffiles(t *testing.T) {
+	if _, err := exec.LookPath("dpkg-deb"); err != nil {
+		t.Skip("no dpkg-deb")
+	}
+	r := &catalog.Recipe{Name: "sway", Kind: catalog.UpstreamBuild, Version: "1.12", Maintainer: "test",
+		Description: "Tiling Wayland compositor", Replaces: []string{"sway"}}
+	stage := t.TempDir()
+	pin, _ := r.PinFile()
+	for _, f := range []string{"/etc/sway/config", "/etc/sway/config.d/50-systemd-user.conf", "/usr/bin/sway", pin} {
+		if err := os.MkdirAll(filepath.Join(stage, filepath.Dir(f)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, f), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("config", filepath.Join(stage, "etc/sway/link")); err != nil {
+		t.Fatal(err)
+	}
+	deb, err := Build(r, Version(r, 13), stage, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := exec.Command("sh", "-c", "dpkg-deb --ctrl-tarfile "+deb+" | tar -xO ./conffiles").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "/etc/sway/config\n/etc/sway/config.d/50-systemd-user.conf\n"
+	if string(got) != want {
+		t.Errorf("conffiles %q, want %q", got, want)
+	}
+}
+
+// Nothing under /etc: no conffiles file at all.
+func TestNoConffiles(t *testing.T) {
+	if _, err := exec.LookPath("dpkg-deb"); err != nil {
+		t.Skip("no dpkg-deb")
+	}
+	r := &catalog.Recipe{Name: "btop", Kind: catalog.UpstreamBuild, Version: "1.4.8", Maintainer: "test", Description: "Resource monitor"}
+	stage := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(stage, "usr/bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "usr/bin/btop"), []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deb, err := Build(r, Version(r, 13), stage, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := exec.Command("sh", "-c", "dpkg-deb --ctrl-tarfile "+deb+" | tar -t").Output(); strings.Contains(string(b), "conffiles") {
+		t.Errorf("conffiles in %s", b)
+	}
+}
+
 // A plan's stub holds only the control file.
 func TestStub(t *testing.T) {
 	if _, err := exec.LookPath("dpkg-deb"); err != nil {

@@ -5,12 +5,13 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -120,7 +121,11 @@ func BuildWith(r *catalog.Recipe, version, stage, out string, depends []string) 
 			return "", err
 		}
 	}
-	if c := conffiles(r, stage); c != "" {
+	c, err := conffiles(r, stage)
+	if err != nil {
+		return "", err
+	}
+	if c != "" {
 		if err := os.WriteFile(filepath.Join(stage, "DEBIAN", "conffiles"), []byte(c), 0o644); err != nil {
 			return "", err
 		}
@@ -202,23 +207,34 @@ Description: %s
 `, r.Package(), version, ArchOf(r), r.Maintainer, size, rel, field, r.Name, r.Description)
 }
 
-// conffiles are the files dpkg keeps when the user edits them.
-func conffiles(r *catalog.Recipe, stage string) string {
+// conffiles are the files dpkg keeps when the user edits them: every
+// regular file under /etc, as debhelper marks them in Debian's packages,
+// whether a recipe's file, its install map or its build.sh put it there.
+// Not the apt pin: dovy's own, it goes with the package.
+func conffiles(r *catalog.Recipe, stage string) (string, error) {
+	pin, _ := r.PinFile()
+	root := filepath.Join(stage, "etc")
 	var b strings.Builder
-	var paths []string
-	for _, f := range r.Files {
-		paths = append(paths, f.Path)
-	}
-	for dst := range r.Install {
-		paths = append(paths, dst)
-	}
-	sort.Strings(paths)
-	for _, p := range paths {
-		if _, err := os.Stat(filepath.Join(stage, p)); err == nil && strings.HasPrefix(p, "/etc/") {
-			b.WriteString(p + "\n")
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == root && errors.Is(err, fs.ErrNotExist) {
+				return fs.SkipAll
+			}
+			return err
 		}
-	}
-	return b.String()
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		rel, err := filepath.Rel(stage, p)
+		if err != nil {
+			return err
+		}
+		if path := "/" + filepath.ToSlash(rel); path != pin {
+			b.WriteString(path + "\n") // WalkDir goes in lexical order
+		}
+		return nil
+	})
+	return b.String(), err
 }
 
 // installedSize counts in KiB, as dpkg does.
