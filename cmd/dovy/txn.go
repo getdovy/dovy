@@ -66,9 +66,12 @@ type txn struct {
 	restoring bool                                 // --restore-config
 	configs   []string                             // config files moved aside, then recreated (--restore-config)
 
-	tmp      string
-	actions  []apt.Action
-	unused   map[string]bool
+	tmp     string
+	actions []apt.Action
+	unused  map[string]bool
+	// leaving: what a removed recipe leaves unused (remove only); apt may
+	// remove some because a package of the recipe goes, not as unused.
+	leaving  map[string]bool
 	final    map[string]bool     // purged after the transaction: i386 packages, then dovy-i386
 	warnings []string            // repeated in Notices
 	ready    map[string]apt.Size // packages built before the plan (vendor .debs, repacks): their sizes
@@ -217,6 +220,11 @@ func (t *txn) simulate(stubs []string) error {
 			return err
 		}
 		t.actions = apt.Parse(out)
+	}
+	for _, x := range t.actions {
+		if (x.Op == "Remv" || x.Op == "Purg") && t.leaving[x.Name] && t.removing[x.Name] == "" {
+			t.unused[x.Name] = true
+		}
 	}
 	return nil
 }
@@ -868,7 +876,19 @@ func (a *app) run(t *txn) int {
 			dovy = append(dovy, p+"="+v)
 		}
 	}
-	sort.Strings(dovy)
+	// In the plan's order: apt settles a choice (a | b) by what it met
+	// first, so another order can choose otherwise.
+	rank := map[string]int{}
+	for i, r := range t.build {
+		rank[r.Package()] = i + 1
+	}
+	sort.Slice(dovy, func(i, j int) bool {
+		a, b := pkgName(dovy[i]), pkgName(dovy[j])
+		if rank[a] != rank[b] {
+			return rank[a] < rank[b]
+		}
+		return dovy[i] < dovy[j]
+	})
 	args := dovy
 	for _, r := range t.request {
 		if !t.final[pkgName(r)] {
