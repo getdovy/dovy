@@ -196,6 +196,18 @@ func (t *txn) simulate(stubs []string) error {
 		before = append(before, x.Name)
 	}
 	t.unused = map[string]bool{}
+	// Packages moving to or from backports first: what apt would remove
+	// only for them stays, and so do the libraries it uses.
+	t.actions = apt.Parse(out)
+	followed := len(t.request)
+	if err := t.follow(stubs); err != nil {
+		return err
+	}
+	if len(t.request) != followed {
+		if out, err = apt.Simulate(opts, t.args(stubs)...); err != nil {
+			return err
+		}
+	}
 	if extra := unused(before, apt.NoLongerRequired(out), t.asked()); len(extra) > 0 {
 		for _, p := range extra {
 			if t.removing[p] == "" { // else the recipe's own package, already noted
@@ -208,9 +220,6 @@ func (t *txn) simulate(stubs []string) error {
 		}
 	}
 	t.actions = apt.Parse(out)
-	if err := t.follow(stubs); err != nil {
-		return err
-	}
 	asked := len(t.request)
 	if err := t.leaveI386(stubs); err != nil {
 		return err
