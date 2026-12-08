@@ -258,6 +258,7 @@ func (a *app) remove(names []string) int {
 		}
 	}
 
+	t.leaving = leaving
 	t.keepFor = func(gone map[string]bool) []ui.Pair { return a.kept(names, rs, inst, gone) }
 	var notes []string
 	for _, n := range names {
