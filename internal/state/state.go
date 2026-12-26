@@ -40,6 +40,8 @@ type Journal struct {
 	Options  []string  `json:"options,omitempty"` // e.g. --reinstall, given again on recovery
 	Recipes  []string  `json:"recipes"`
 	Packages []Package `json:"packages"`
+	Auto     []string  `json:"auto,omitempty"`   // to mark once apt is done:
+	Manual   []string  `json:"manual,omitempty"` // apt marks what it is given by name
 	Started  time.Time `json:"started"`
 }
 

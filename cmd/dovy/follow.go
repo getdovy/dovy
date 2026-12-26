@@ -13,10 +13,8 @@ import (
 
 // follow keeps packages apt would remove only because they pin the exact version
 // of a package moving between stable and backports (firmware-linux-nonfree).
+// What Debian's own upgrade removes is in t.removing already.
 func (t *txn) follow(stubs []string) error {
-	if t.verb == "upgrade" { // Debian's dist-upgrade removes as apt does
-		return nil
-	}
 	for round := 0; round < 4; round++ {
 		asked := t.asked()
 		var toBpo, toStable, broken []string

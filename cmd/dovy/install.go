@@ -284,6 +284,7 @@ func (a *app) install(args []string) int {
 
 	// Pairs: the other half goes; its backports packages return to stable
 	// unless this half keeps them on backports.
+	var halves []string
 	for _, x := range t.build {
 		r := rs[x.Name]
 		if r == nil {
@@ -296,6 +297,7 @@ func (a *app) install(args []string) int {
 			}
 			t.removing[p] = "replaced by " + r.Name
 			t.request = append(t.request, p+"-")
+			halves = append(halves, p)
 			x.Replaced = inherit(x, inst[p].Replaced)
 			if o := rs[c]; o != nil {
 				t.expectWith(o, inst)
@@ -303,6 +305,15 @@ func (a *app) install(args []string) int {
 			if o := rs[c]; o != nil && o.Backports && !r.Backports {
 				t.leaveBackports(o.Packages, nil, inst, nil)
 			}
+		}
+	}
+	if len(halves) > 0 { // what came with them may go by a conflict
+		if t.leaving, err = leftUnused(t.opts, append([]string{"remove"}, halves...)); err != nil {
+			a.errs.Fail(err.Error(), "unchanged", "check that apt works: sudo apt-get check", "")
+			return exitFailed
+		}
+		for _, x := range t.build {
+			x.Replaced = notWith(x.Replaced, t.leaving)
 		}
 	}
 	return a.run(t)
@@ -320,6 +331,18 @@ func inherit(x *catalog.Recipe, replaced string) []string {
 		f := strings.Fields(e)
 		if len(f) == 2 && contains(x.Replaces, strings.TrimSuffix(f[0], ":i386")) && !have[f[0]] {
 			have[f[0]] = true
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// notWith leaves out what came with the other half: automatic, and unused once
+// it goes. Removing x must not bring that back.
+func notWith(replaced []string, leaving map[string]bool) []string {
+	var out []string
+	for _, e := range replaced {
+		if p, mark, _ := strings.Cut(e, " "); mark != "auto" || !leaving[p] {
 			out = append(out, e)
 		}
 	}
@@ -463,15 +486,14 @@ func (t *txn) leaveBackports(pinned, others []string, inst map[string]pkgInfo, l
 	for _, p := range installedDeps(others) {
 		keep[p] = true
 	}
-	var pkgs []string
+	var pkgs, unused []string
 	for _, p := range installedDeps(pinned) {
 		i, ok := installedAs(inst, p)
 		if !ok || keep[p] || !strings.Contains(i.Version, "~bpo") {
 			continue
 		}
-		if leaving[p] { // unused once the recipe goes: removed, named
-			t.removing[p] = "from backports"
-			t.request = append(t.request, p+"-")
+		if leaving[p] {
+			unused = append(unused, p)
 		} else if manual[p] && !contains(pinned, p) {
 			continue // the user's own backports package
 		} else {
@@ -482,16 +504,75 @@ func (t *txn) leaveBackports(pinned, others []string, inst map[string]pkgInfo, l
 			pkgs = append(pkgs, p+":i386")
 		}
 	}
-	stable := apt.Stable(t.opts, pkgs)
-	for _, p := range pkgs {
-		if v := stable[p]; v != "" {
-			t.down[p] = true
-			t.request = append(t.request, p+"="+v)
-		} else {
-			t.removing[p] = "from backports"
-			t.request = append(t.request, p+"-")
+	for round := 0; len(pkgs) > 0 && round < 10; round++ {
+		stable := apt.Stable(t.opts, pkgs)
+		for _, p := range pkgs {
+			if v := stable[p]; v != "" {
+				t.down[p] = true
+				t.request = append(t.request, p+"="+v)
+			} else {
+				t.removing[p] = "from backports"
+				t.request = append(t.request, p+"-")
+			}
+		}
+		pkgs = nil
+		// Stable's versions may use what backports' do not: that returns too.
+		out, err := apt.Simulate(append(append([]string{}, apt.Unused...), t.opts...), t.args(nil)...)
+		if err != nil {
+			pkgs, unused = unmetBy(unused, t.down, err.Error())
+			continue // none: the plan itself reports it
+		}
+		pkgs, unused = usedAgain(unused, out)
+	}
+	for _, p := range unused { // removed, named
+		t.removing[p] = "from backports"
+		t.request = append(t.request, p+"-")
+	}
+}
+
+// usedAgain splits what was unused by apt's answer: what it neither removes nor
+// calls unused is needed.
+func usedAgain(unused []string, out string) (needed, still []string) {
+	gone := map[string]bool{}
+	for _, p := range apt.NoLongerRequired(out) {
+		gone[p] = true
+	}
+	for _, x := range apt.Parse(out) {
+		if x.Op == "Remv" || x.Op == "Purg" {
+			gone[x.Name] = true
 		}
 	}
+	for _, p := range unused {
+		if gone[p] {
+			still = append(still, p)
+		} else {
+			needed = append(needed, p)
+		}
+	}
+	return needed, still
+}
+
+// unmetBy splits what was unused by the dependencies apt could not satisfy. An
+// i386 copy not there yet is named too, once: the recipe's pin still holds, and
+// both architectures need one version.
+func unmetBy(unused []string, down map[string]bool, reason string) (needed, still []string) {
+	words := map[string]bool{}
+	for _, w := range strings.Fields(reason) {
+		words[w] = true
+	}
+	for _, p := range unused {
+		if words[p] || words[p+":i386"] {
+			needed = append(needed, p)
+		} else {
+			still = append(still, p)
+		}
+	}
+	for _, p := range append(sortedKeys(down), needed...) {
+		if words[p+":i386"] && !down[p+":i386"] {
+			needed = append(needed, p+":i386")
+		}
+	}
+	return needed, still
 }
 
 func installedDeps(pkgs []string) []string {
@@ -722,12 +803,35 @@ func (a *app) unfinished(command string, args []string) int {
 		a.errs.Fail(err.Error(), "possibly half-installed", "sudo apt-get -f install", "")
 		return exitFailed
 	}
+	inst, err := dpkgInstalled()
+	if err != nil {
+		a.errs.Fail(err.Error(), "dpkg recovered; journal left", "check that dpkg works", "")
+		return exitFailed
+	}
+	// The plan is made again from what is installed: it no longer knows these.
+	for _, m := range []struct {
+		mark string
+		pkgs []string
+	}{{"auto", j.Auto}, {"manual", j.Manual}} {
+		var here []string
+		for _, p := range m.pkgs {
+			if _, ok := installedAs(inst, p); ok {
+				here = append(here, p)
+			}
+		}
+		if len(here) == 0 {
+			continue
+		}
+		if out, err := exec.Command("sudo", append([]string{"--", "apt-mark", m.mark}, here...)...).CombinedOutput(); err != nil {
+			a.out.Say(ui.Yellow, "Warning:", "could not mark "+strings.Join(here, ", ")+" "+m.mark+": "+strings.TrimSpace(string(out)))
+		}
+	}
 	if err := a.root("rm", "-f", state.JournalPath(state.Dir)); err != nil {
 		a.errs.Fail(err.Error(), "dpkg recovered; journal left", "sudo rm "+state.JournalPath(state.Dir), "")
 		return exitFailed
 	}
 	// Installed packages no longer need their downloads.
-	if inst, err := dpkgInstalled(); err == nil && !apt.KeepsDownloads() {
+	if !apt.KeepsDownloads() {
 		var done []apt.Action
 		for _, p := range j.Packages {
 			if i, ok := installedAs(inst, p.Name); ok && i.Version == p.Version {
@@ -766,9 +870,10 @@ func (a *app) lock() (*os.File, int) {
 	return f, exitOK
 }
 
-// sudo keeps the timestamp fresh until stop.
+// sudo keeps the timestamp fresh until stop. It asks through a command:
+// "-v" wants a password when any of the user's rules does, NOPASSWD or not.
 func (a *app) sudo() (stop func(), err error) {
-	cmd := exec.Command("sudo", "-v")
+	cmd := exec.Command("sudo", "--", "true")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	begun := time.Now()
 	if err := cmd.Run(); err != nil {

@@ -78,8 +78,8 @@ type txn struct {
 	tmp     string
 	actions []apt.Action
 	unused  map[string]bool
-	// leaving: what a removed recipe leaves unused (remove only); apt may
-	// remove some because a package of the recipe goes, not as unused.
+	// leaving: what a removed recipe or a pair's other half leaves unused; apt
+	// may remove some because a package of the recipe goes, not as unused.
 	leaving  map[string]bool
 	final    map[string]bool     // purged after the transaction: i386 packages, then dovy-i386
 	warnings []string            // repeated in Notices
@@ -94,6 +94,33 @@ const rounds = 3
 func (t *txn) args(stubs []string) []string {
 	a := append([]string{"install"}, t.flags()...)
 	return append(append(a, stubs...), t.request...)
+}
+
+// marks are the apt marks to set once apt is done, by "auto" and "manual".
+func (t *txn) marks(manual map[string]bool) map[string][]string {
+	// Packages named only to pick a version stay automatic.
+	var auto []string
+	for _, r := range t.request {
+		n := strings.FieldsFunc(r, func(c rune) bool { return c == '/' || c == '=' })[0]
+		if !strings.HasSuffix(r, "-") && !manual[n] {
+			auto = append(auto, n)
+		}
+	}
+	for _, p := range sortedKeys(t.reinstall) {
+		if !manual[p] { // named to reinstall, which apt marks manual
+			auto = append(auto, p)
+		}
+	}
+	marks := map[string][]string{}
+	for _, n := range auto {
+		if t.restored[n] == "" {
+			marks["auto"] = append(marks["auto"], n)
+		}
+	}
+	for _, n := range sortedKeys(t.restored) { // as before the recipe (ADR 0016)
+		marks[t.restored[n]] = append(marks[t.restored[n]], n)
+	}
+	return marks
 }
 
 // named is args once dovy's packages are in its repository and the capabilities
@@ -892,6 +919,8 @@ func (a *app) run(t *txn) int {
 	for _, x := range t.actions {
 		j.Packages = append(j.Packages, state.Package{Name: x.Name, Version: x.Version})
 	}
+	marks := t.marks(manual)
+	j.Auto, j.Manual = append(marks["auto"], sortedKeys(t.caps)...), marks["manual"]
 	jp, err := j.Encode(t.tmp)
 	if err == nil {
 		err = a.root("install", "-m", "644", jp, state.JournalPath(state.Dir))
@@ -1066,31 +1095,6 @@ func (a *app) run(t *txn) int {
 		}
 	}
 
-	// Packages named only to pick a version stay automatic.
-	var auto []string
-	for _, r := range t.request {
-		n := strings.FieldsFunc(r, func(c rune) bool { return c == '/' || c == '=' })[0]
-		if !strings.HasSuffix(r, "-") && !manual[n] {
-			auto = append(auto, n)
-		}
-	}
-	var wasAuto []string
-	for p := range t.reinstall {
-		if !manual[p] { // named to reinstall, which apt marks manual
-			wasAuto = append(wasAuto, p)
-		}
-	}
-	sort.Strings(wasAuto)
-	auto = append(auto, wasAuto...)
-	marks := map[string][]string{}
-	for _, n := range auto {
-		if t.restored[n] == "" {
-			marks["auto"] = append(marks["auto"], n)
-		}
-	}
-	for _, n := range sortedKeys(t.restored) { // as before the recipe (ADR 0016)
-		marks[t.restored[n]] = append(marks[t.restored[n]], n)
-	}
 	for _, m := range []string{"auto", "manual"} {
 		if len(marks[m]) == 0 {
 			continue

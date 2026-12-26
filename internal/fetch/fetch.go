@@ -39,6 +39,9 @@ var Client = &http.Client{
 		TLSHandshakeTimeout:   30 * time.Second,
 		ResponseHeaderTimeout: time.Minute,
 		ForceAttemptHTTP2:     true,
+		IdleConnTimeout:       90 * time.Second,
+		// A dead connection is found and closed; another try would wait on it again.
+		HTTP2: &http.HTTP2Config{SendPingTimeout: 15 * time.Second, PingTimeout: 15 * time.Second},
 	},
 	CheckRedirect: httpsOnly,
 }
