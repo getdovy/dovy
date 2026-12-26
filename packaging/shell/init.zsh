@@ -1,5 +1,5 @@
 # dovy's shell setup for zsh: the zsh part of every installed recipe that
-# has one, from /usr/share/dovy/shell/zsh. Each goes with its recipe.
+# has one, from /usr/share/dovy/shell/zsh.
 # ~/.zshrc loads this with:  . /usr/share/dovy/shell/init.zsh
 [[ -o interactive ]] || return
 for _dovy_part in /usr/share/dovy/shell/zsh/*.zsh(N); do

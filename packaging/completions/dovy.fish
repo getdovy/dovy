@@ -52,7 +52,7 @@ complete -c dovy -n __fish_use_subcommand -a list -d 'installed recipes, or --al
 complete -c dovy -n __fish_use_subcommand -a search -d 'search names and descriptions'
 complete -c dovy -n __fish_use_subcommand -a show -d 'details of a recipe'
 complete -c dovy -n __fish_use_subcommand -a check -d 'report problems'
-complete -c dovy -n __fish_use_subcommand -a clean -d 'delete downloads and builds in your cache'
+complete -c dovy -n __fish_use_subcommand -a clean -d 'delete the caches'
 complete -c dovy -n '__fish_seen_subcommand_from install' -a '(__dovy_offer install)'
 complete -c dovy -n '__fish_seen_subcommand_from remove' -a '(__dovy_offer remove)'
 complete -c dovy -n '__fish_seen_subcommand_from show; and test (count (commandline -opc)) -eq 2' -a '(__dovy_offer show)'
