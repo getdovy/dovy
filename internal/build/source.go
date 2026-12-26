@@ -191,7 +191,7 @@ func sandboxed(r *catalog.Recipe, release int, cache, work string) (string, erro
 	if len(r.BuildDepends) > 0 {
 		deps := append([]string{}, r.BuildDepends...)
 		sort.Strings(deps)
-		install := "apt-get update -q\napt-get install -y -q " + strings.Join(deps, " ")
+		install := "apt-get update -q\napt-get install -y -q" + suite(r, b) + " " + strings.Join(deps, " ")
 		if layer, err = b.Layer(r.Name, install, work, install); err != nil {
 			return "", fmt.Errorf("build dependencies: %w", err)
 		}
@@ -207,6 +207,17 @@ func sandboxed(r *catalog.Recipe, release int, cache, work string) (string, erro
 		return "", err
 	}
 	return deb.BuildWith(r, deb.Version(r, release), stage, filepath.Join(cache, "debs"), depends)
+}
+
+// suite takes the build dependencies from backports when the recipe
+// requires them, else from stable.
+func suite(r *catalog.Recipe, b *sandbox.Box) string {
+	for _, n := range r.Needs() {
+		if n == "backports" {
+			return " -t " + b.Codename + "-backports"
+		}
+	}
+	return ""
 }
 
 const shlibdeps = `cd /build
@@ -233,7 +244,7 @@ func readDepends(p string) ([]string, error) {
 	return nil, nil
 }
 
-// rebuild builds Debian testing's source against stable (and backports if needed), offline.
+// rebuild builds Debian testing's source against stable (and backports if required), offline.
 func rebuild(r *catalog.Recipe, release int, cache, work string) (string, error) {
 	s := r.Sources[0]
 	files, err := sourceFiles(s.URL, s.SHA256, cache, work)
@@ -255,13 +266,7 @@ func rebuild(r *catalog.Recipe, release int, cache, work string) (string, error)
 		return "", err
 	}
 	defer done()
-	target := ""
-	for _, n := range r.Needs() {
-		if n == "backports" {
-			target = " -t " + b.Codename + "-backports"
-		}
-	}
-	install := "apt-get update -q\napt-get build-dep -y -q" + target + " /build/" + dsc
+	install := "apt-get update -q\napt-get build-dep -y -q" + suite(r, b) + " /build/" + dsc
 	layer, err := b.Layer(r.Name, install+"\n"+strings.Join(files, "\n"), work, install)
 	if err != nil {
 		return "", fmt.Errorf("build dependencies (Debian stable): %w", err)

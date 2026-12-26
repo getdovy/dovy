@@ -274,6 +274,12 @@ func (a *app) upgrade() int {
 		return exitFailed
 	}
 
+	// A backports recipe that comes now has no pin yet: asked for, as install does.
+	t.suite = codename + "-backports"
+	if names := backportsPackages(t.build, rs); len(names) > 0 {
+		t.toBackports(names)
+	}
+
 	// Debian's dist-upgrade goes into the same transaction.
 	if code := t.distUpgrade(a); code != exitOK {
 		return code
@@ -291,6 +297,18 @@ func (a *app) upgrade() int {
 		return exitOK
 	}
 	return a.run(t)
+}
+
+// backportsPackages are Debian's packages of the backports recipes in build,
+// as the catalog lists them: build's also name dovy's capability packages.
+func backportsPackages(build []*catalog.Recipe, rs map[string]*catalog.Recipe) []string {
+	var names []string
+	for _, x := range build {
+		if r := rs[x.Name]; r != nil && r.Backports {
+			names = append(names, r.Packages...)
+		}
+	}
+	return names
 }
 
 // leaveOut adds to left the recipes that need one left out, and new recipes whose
