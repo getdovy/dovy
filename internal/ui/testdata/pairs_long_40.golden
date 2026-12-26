@@ -1,0 +1,16 @@
+------------ System changes ------------
+  download.docker.com repository, not
+  pinned
+    docker
+  config restored:
+  /etc/sysctl.d/99-dovy.conf,
+  /etc/default/scx,
+  /etc/modprobe.d/nvidia.conf
+    dovy-defaults; edited copies kept as
+    <file>.dpkg-old
+  i386 architecture
+    steam, heroic, lutris,
+    faugus-launcher,
+    python3-umu-launcher, gamemode,
+    mangohud
+

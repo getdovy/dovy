@@ -12,8 +12,7 @@ import (
 //
 // The name comes last, so a narrow terminal cuts it before the numbers.
 
-// window is how far back speed and time left look: they follow the current
-// rate, not the average since the start.
+// window is the span speed and time left are measured over.
 const window = 5 * time.Second
 
 type sample struct {
@@ -114,9 +113,10 @@ func splitUnit(s string) (num, unit string) {
 
 const barWidth = 16
 
-// Download is a file's progress; total <= 0 when the server does not say.
-func Download(m *Meter, name string, got, total int64, now time.Time) string {
-	return bytesLine(m, name, got, total, now, name)
+// Download is the progress of one or more files, those on their way named;
+// total <= 0 when a server does not say.
+func Download(m *Meter, names string, got, total int64, now time.Time) string {
+	return bytesLine(m, "", got, total, now, names)
 }
 
 func bytesLine(m *Meter, key string, got, total int64, now time.Time, name string) string {
@@ -154,8 +154,8 @@ func StepBytes(m *Meter, key string, pct float64, total int64, now time.Time, ex
 	return bytesLine(m, key, got, total, now, extra)
 }
 
-// Countdown is the time left against an estimate from an earlier run; past
-// it, how much longer this run is taking. No estimate: how long so far.
+// Countdown is the time left against an earlier run's; past it, the excess.
+// Without an estimate: the time so far.
 func Countdown(elapsed, estimate time.Duration) string {
 	switch {
 	case estimate <= 0:
