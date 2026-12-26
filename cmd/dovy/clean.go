@@ -3,94 +3,128 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/getdovy/dovy/internal/apt"
 	"github.com/getdovy/dovy/internal/build"
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/log"
+	"github.com/getdovy/dovy/internal/repo"
 	"github.com/getdovy/dovy/internal/sandbox"
 	"github.com/getdovy/dovy/internal/state"
 	"github.com/getdovy/dovy/internal/ui"
 )
 
-// The cache holds only what can be fetched or built again; what is installed
-// is in the local repository.
+// A run that succeeds deletes its downloads and builds. Kept: the index, .debs
+// built from source, the sandbox's base. A run that fails or is cancelled keeps
+// everything for the next. APT::Keep-Downloaded-Packages "true" keeps downloads.
 
-// With no paths, dropBuilt deletes every .deb this plan made. A failed run
-// keeps them: its error message points there.
-func (t *txn) dropBuilt(paths ...string) {
+// aptArchives is where apt keeps the packages it downloads; tests change it.
+var aptArchives = "/var/cache/apt/archives"
+
+// dropBuilt deletes the .debs built for a plan not confirmed.
+func (t *txn) dropBuilt() {
 	cache, err := build.CacheDir()
 	if err != nil {
 		return
 	}
-	if len(paths) == 0 {
-		for _, d := range t.prebuilt {
-			paths = append(paths, d)
-		}
-		for _, d := range t.parts {
-			paths = append(paths, d)
-		}
+	paths := []string{}
+	for _, d := range t.prebuilt {
+		paths = append(paths, d)
 	}
-	dir := filepath.Join(cache, "debs")
+	for _, d := range t.parts {
+		paths = append(paths, d)
+	}
 	for _, p := range paths {
-		if filepath.Dir(p) == dir { // never the repository's copy a reinstall used
+		if filepath.Dir(p) == filepath.Join(cache, "debs") { // never the repository's copy a reinstall used
 			os.Remove(p)
 		}
 	}
 }
 
-// pruneCache runs only after a successful run: the local repository then holds
-// the repacked vendor packages.
-func (a *app) pruneCache() {
-	cache, err := build.CacheDir()
-	if err != nil {
+// tidy runs once a run has succeeded.
+func (a *app) tidy(t *txn, logf io.Writer) {
+	keep := apt.KeepsDownloads()
+	warn := func(what string, err error) {
+		if err != nil {
+			a.out.Say(ui.Yellow, "Warning:", what+": "+err.Error())
+		}
+	}
+
+	// The local repository keeps what is installed, without files that can be
+	// downloaded again. apt is told when an entry went.
+	inst, err := dpkgInstalled()
+	if err == nil {
+		rs, _ := catalog.Load(a.dir, nil)
+		var changed bool
+		changed, err = repo.Settle(repo.Dir, ours(inst), func(recipe string) bool { return !keep && downloaded(rs[recipe]) }, a.root)
+		if changed && err == nil {
+			err = a.refreshDovy(t, logf, false)
+		}
+	}
+	warn("local repository", err)
+	if keep {
 		return
 	}
-	rs, err := catalog.Load(a.dir, nil)
-	if err != nil {
-		return
-	}
-	keep := map[string]bool{}
-	for _, r := range rs {
-		for _, s := range r.Sources {
-			keep[s.SHA256] = true
+
+	l := a.out.Live(ui.Cyan, "Cleaning", func(*ui.Live) (string, string) { return "downloads and builds", "" })
+	defer l.Stop()
+	var done []apt.Action // Debian's and vendors' packages of this run
+	for _, x := range t.actions {
+		if x.Op == "Inst" && t.versions[x.Name] == "" {
+			done = append(done, x)
 		}
 	}
-	dir := filepath.Join(cache, "sources")
-	es, _ := os.ReadDir(dir)
-	var names []string
-	for _, e := range es {
-		names = append(names, e.Name())
+	warn("apt's downloads", a.dropArchived(done))
+	if cache, err := build.CacheDir(); err == nil {
+		dropCache(cache)
 	}
-	for _, n := range stale(names, keep) {
-		os.Remove(filepath.Join(dir, n))
-	}
-	os.RemoveAll(filepath.Join(cache, "vendor"))
 }
 
-// Only sha256-named downloads are stale; anything else, such as .part-*, stays.
-func stale(names []string, keep map[string]bool) []string {
-	var out []string
-	for _, n := range names {
-		if isSHA256(n) && !keep[n] {
-			out = append(out, n)
-		}
+// dropArchived deletes what apt downloaded of these packages.
+func (a *app) dropArchived(done []apt.Action) error {
+	var debs []string
+	for _, x := range done {
+		debs = append(debs, archived(x)...)
 	}
-	return out
+	if len(debs) == 0 {
+		return nil
+	}
+	return a.root(append([]string{"rm", "-f", "--"}, debs...)...)
 }
 
-func isSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for _, c := range s {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
-			return false
+// ours are dovy's packages with their versions.
+func ours(inst map[string]pkgInfo) map[string]string {
+	m := map[string]string{}
+	for p, i := range inst {
+		if i.Recipe != "" || i.Capability != "" {
+			name, _, _ := strings.Cut(p, ":")
+			m[name] = i.Version
 		}
 	}
-	return true
+	return m
+}
+
+// downloaded reports whether r's package comes back with a download, not a
+// build. A recipe no longer in the catalog does not.
+func downloaded(r *catalog.Recipe) bool {
+	return r != nil && (r.Kind == catalog.UpstreamBinary || r.Repo != nil && r.Repo.Repack)
+}
+
+// dropCache empties dovy's cache except build logs and the sandbox's base. The
+// folders stay: one may be a link to another disk.
+func dropCache(cache string) {
+	for _, d := range []string{"sources", "debs", "build", "vendor"} {
+		es, _ := os.ReadDir(filepath.Join(cache, d))
+		for _, e := range es {
+			sandbox.Remove(filepath.Join(cache, d, e.Name()))
+		}
+	}
+	sandbox.Trim(filepath.Join(cache, "sandbox"))
 }
 
 func (a *app) pruneLogs() {
@@ -113,32 +147,67 @@ func (a *app) pruneLogs() {
 	a.root(args...)
 }
 
-// The local repository, which apt installs from, and the logs are not touched.
+// clean deletes dovy's cache and, once confirmed, the packages apt keeps. The
+// local repository and the logs are not touched.
 func (a *app) clean() int {
 	cache, err := build.CacheDir()
 	if err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
 		return exitFailed
 	}
-	if _, err := os.Lstat(cache); errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(a.out.Out, "Nothing to clean: "+cache+" does not exist.")
-		return exitOK
-	}
 	// Not while another dovy builds and installs from it.
-	if f, err := state.Lock(state.Dir); err == nil {
-		defer f.Close()
+	lock, err := state.Lock(state.Dir)
+	if err == nil {
+		defer lock.Close()
 	} else if errors.Is(err, state.ErrBusy) {
 		a.errs.Fail("another dovy is running", "unchanged", "wait for it to finish, then: dovy clean", "")
 		return exitFailed
 	}
-	size := treeSize(cache)
-	if err := sandbox.Remove(cache); err != nil { // the sandbox's files belong to subuids
-		a.errs.Fail(err.Error(), "partly cleaned", "dovy clean", "")
+	if _, err := os.Lstat(cache); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(a.out.Out, "Nothing to clean: "+cache+" does not exist.")
+	} else {
+		size := treeSize(cache)
+		if err := sandbox.Remove(cache); err != nil { // the sandbox's files belong to subuids
+			a.errs.Fail(err.Error(), "partly cleaned", "dovy clean", "")
+			return exitFailed
+		}
+		a.out.Say(ui.Green, "Removed:", fmt.Sprintf("%s (%s)", cache, ui.Bytes(size)))
+		fmt.Fprintln(a.out.Out, "Recreated when needed.")
+	}
+	n, size := aptKeeps()
+	if n == 0 || apt.KeepsDownloads() {
+		return exitOK
+	}
+	a.out.Blank()
+	a.out.Say(ui.Yellow, "Kept by apt:", fmt.Sprintf("%d %s in %s (%s)", n, plural(n, "package"), aptArchives, ui.Bytes(size)))
+	fmt.Fprintln(a.out.Out, "Once confirmed, deleted with: sudo apt-get clean")
+	if !a.out.Confirm(a.in) {
+		fmt.Fprintln(a.out.Out, "Kept.")
+		return exitOK
+	}
+	stop, err := a.sudo()
+	if err != nil {
+		a.errs.Fail("sudo: "+err.Error(), "dovy's cache cleaned; apt's unchanged", "sudo apt-get clean", "")
 		return exitFailed
 	}
-	a.out.Say(ui.Green, "Removed:", fmt.Sprintf("%s (%s)", cache, ui.Bytes(size)))
-	fmt.Fprintln(a.out.Out, "Downloads and builds come back when a recipe needs them; the sandbox is made again by the next source build.")
+	defer stop()
+	if err := apt.Run(io.Discard, a.aptLine(nil, nil), append([]string{"clean"}, apt.Options...)...); err != nil {
+		a.errs.Fail(err.Error(), "dovy's cache cleaned; apt's possibly in part", "sudo apt-get clean", "")
+		return exitFailed
+	}
+	a.out.Say(ui.Green, "Removed:", fmt.Sprintf("%d %s in %s (%s)", n, plural(n, "package"), aptArchives, ui.Bytes(size)))
 	return exitOK
+}
+
+// aptKeeps counts the packages apt has kept after installing them.
+func aptKeeps() (n int, size int64) {
+	debs, _ := filepath.Glob(filepath.Join(aptArchives, "*.deb"))
+	for _, d := range debs {
+		if fi, err := os.Stat(d); err == nil {
+			n, size = n+1, size+fi.Size()
+		}
+	}
+	return n, size
 }
 
 func treeSize(dir string) int64 {
