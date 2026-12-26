@@ -66,3 +66,40 @@ func TestPruneArchives(t *testing.T) {
 		t.Errorf("kept %v\nwant %s", got, want)
 	}
 }
+
+// After a run only the base and its own packages stay.
+func TestTrim(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		p := filepath.Join(dir, name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("base.id", "x")
+	write("base/var/lib/dpkg/status", "Package: bash\nStatus: install ok installed\nArchitecture: amd64\nVersion: 5.2-1\nDescription: shell\n Version: 9 in a text\n\nPackage: login\nArchitecture: amd64\nVersion: 1:4.16-2\n")
+	for _, f := range []string{"bash_5.2-1_amd64.deb", "login_1%3a4.16-2_amd64.deb", "llvm_19_amd64.deb", "bash_5.1-1_amd64.deb", "lock"} {
+		write("archives/"+f, "")
+	}
+	write("layers/ghostty/up/usr/bin/zig", "")
+	write("run-123/up/x", "")
+	write("base.tar", "")
+	Trim(dir)
+	var got []string
+	filepath.WalkDir(dir, func(p string, d os.DirEntry, _ error) error {
+		if !d.IsDir() {
+			rel, _ := filepath.Rel(dir, p)
+			got = append(got, rel)
+		}
+		return nil
+	})
+	want := "archives/bash_5.2-1_amd64.deb archives/lock archives/login_1%3a4.16-2_amd64.deb base/var/lib/dpkg/status base.id"
+	if strings.Join(got, " ") != want {
+		t.Errorf("got  %s\nwant %s", strings.Join(got, " "), want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "layers")); err == nil {
+		t.Error("layers kept")
+	}
+	Trim(filepath.Join(dir, "none")) // nothing built from source yet
+}
