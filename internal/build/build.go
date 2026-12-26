@@ -103,23 +103,31 @@ func Parts(r *catalog.Recipe, release int, cache string) ([]Part, string, error)
 	}
 	defer os.RemoveAll(work)
 	version := deb.Version(r, release)
+	return several(r, version, work, filepath.Join(cache, "debs"), func(i int) (string, error) {
+		s := r.Sources[i]
+		p, err := fetch.Get(s.URL, s.SHA256, filepath.Join(cache, "sources"))
+		if err != nil {
+			return "", err
+		}
+		return repack(r, p, "", version, cache, filepath.Join(work, fmt.Sprint(i)))
+	})
+}
+
+// several makes one .deb per source, and r's own, which depends on them.
+func several(r *catalog.Recipe, version, work, out string, one func(i int) (string, error)) ([]Part, string, error) {
 	var parts []Part
 	var depends []string
 	seen := map[string]bool{}
-	for i, s := range r.Sources {
-		p, err := fetch.Get(s.URL, s.SHA256, filepath.Join(cache, "sources"))
+	for i := range r.Sources {
+		d, err := one(i)
 		if err != nil {
 			return nil, "", err
 		}
-		d, err := repack(r, p, "", version, cache, filepath.Join(work, fmt.Sprint(i)))
+		b, err := exec.Command("dpkg-deb", "-f", d, "Package").Output()
 		if err != nil {
 			return nil, "", err
 		}
-		out, err := exec.Command("dpkg-deb", "-f", d, "Package").Output()
-		if err != nil {
-			return nil, "", err
-		}
-		name := strings.TrimSpace(string(out))
+		name := strings.TrimSpace(string(b))
 		if seen[name] || name == r.Package() {
 			return nil, "", fmt.Errorf("%s: package %s given twice", r.Name, name)
 		}
@@ -131,7 +139,7 @@ func Parts(r *catalog.Recipe, release int, cache string) ([]Part, string, error)
 	if err := os.MkdirAll(stage, 0o755); err != nil {
 		return nil, "", err
 	}
-	meta, err := deb.BuildWith(r, version, stage, filepath.Join(cache, "debs"), depends)
+	meta, err := deb.BuildWith(r, version, stage, out, depends)
 	return parts, meta, err
 }
 
@@ -169,29 +177,9 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 	if err != nil {
 		return "", err
 	}
-	pkg := want
-	if pkg == "" {
-		pkg = field(string(b), "Package")
-	}
-	fields, err := Restamp(string(b), pkg, version, r.Name)
+	pkg, fields, err := stamp(r, string(b), want, version)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", r.Name, err)
-	}
-	if want != "" {
-		// The recipe's packages add what the vendor's Depends miss.
-		switch {
-		case IsDeb(r):
-			fields = merge(fields, "Depends", r.Packages)
-		case r.Repo != nil && r.Repo.Repack && len(r.Packages) > 1: // the first is its own
-			fields = merge(fields, "Depends", r.Packages[1:])
-		}
-		fields = merge(fields, "Conflicts", deb.Conflicts(r)) + deb.ReplacedField(r)
-	}
-	if r.Release != "" {
-		fields += "X-Dovy-Release: " + r.Release + "\n"
-	}
-	if h := r.SetupHash(); h != "" && want != "" { // the recipe's own package
-		fields += "X-Dovy-Setup: " + h + "\n"
+		return "", err
 	}
 	if want != "" {
 		if err := deb.WriteShell(r, raw); err != nil {
@@ -242,6 +230,34 @@ func repack(r *catalog.Recipe, p, want, version, cache, work string) (string, er
 		return "", fmt.Errorf("dpkg-deb -b: %s", strings.TrimSpace(string(b)))
 	}
 	return d, nil
+}
+
+// stamp is the vendor's control file with dovy's version and fields and the
+// recipe's additions. want is as in repack.
+func stamp(r *catalog.Recipe, control, want, version string) (pkg, fields string, err error) {
+	if pkg = want; pkg == "" {
+		pkg = field(control, "Package")
+	}
+	if fields, err = Restamp(control, pkg, version, r.Name); err != nil {
+		return "", "", fmt.Errorf("%s: %w", r.Name, err)
+	}
+	if want != "" {
+		// The recipe's packages add what the vendor's Depends miss.
+		switch {
+		case IsDeb(r):
+			fields = merge(fields, "Depends", r.Packages)
+		case r.Repo != nil && r.Repo.Repack && len(r.Packages) > 1: // the first is its own
+			fields = merge(fields, "Depends", r.Packages[1:])
+		}
+		fields = merge(fields, "Conflicts", deb.Conflicts(r)) + deb.ReplacedField(r)
+	}
+	if r.Release != "" {
+		fields += "X-Dovy-Release: " + r.Release + "\n"
+	}
+	if h := r.SetupHash(); h != "" && want != "" { // the recipe's own package
+		fields += "X-Dovy-Setup: " + h + "\n"
+	}
+	return pkg, fields, nil
 }
 
 func Restamp(control, pkg, version, recipe string) (string, error) {

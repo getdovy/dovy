@@ -12,10 +12,9 @@ import (
 	"github.com/getdovy/dovy/internal/sandbox"
 )
 
-// The source build running now: its phase and since when, for the live line.
-// Each phase's length is kept per recipe (the sandbox's for all), so the next
-// build counts down from what that phase took, not from a total that
-// included a step now cached.
+// The running source build's phase and its start, for the live line. Durations
+// are kept per recipe and phase (the sandbox's for all): a cached step does not
+// skew the countdown.
 var running struct {
 	mu    sync.Mutex
 	phase string
