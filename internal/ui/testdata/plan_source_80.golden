@@ -1,0 +1,15 @@
+--------------------------- Installing dependencies ----------------------------
+  Package        Version                               Source      Size
+  firefox        162.0.2~build1
+    namespaces/moz-fx-productdelivery-pr-38b5/repositories/mozilla
+                                                               91.3 MiB
+    upgrades 162.0.1~build1
+  mpv            0.40.0-3+deb13u1                      Debian   1.4 MiB
+  libasound2t64  1.2.14-1                              Debian   400 KiB
+  libldb2        2:2.11.0+samba4.22.11+dfsg-0+deb13u2  Debian   142 KiB
+    upgrades 2:2.11.0+samba4.22.6+dfsg-0+deb13u1
+  libwbclient0   2:4.22.11+dfsg-0+deb13u2              Debian    60 KiB
+  network-manager-config-connectivity-debian
+                 1.52.1-1                              Debian    20 KiB
+  libvulkan1     1.4.309.0-1                           Debian   151 KiB
+

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,7 +12,6 @@ import (
 	"sync"
 
 	"github.com/getdovy/dovy/internal/apt"
-	"github.com/getdovy/dovy/internal/build"
 	"github.com/getdovy/dovy/internal/capability"
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/deb"
@@ -58,10 +58,10 @@ func (t *txn) planCap(r *catalog.Recipe) (added, updated bool) {
 }
 
 // Capabilities are built and installed first. needs maps a capability to the
-// recipes asking for it.
-func (t *txn) capabilities(needs map[string][]string, codename string, sim *simConfig) error {
+// recipes asking for it; lists has the Release files of the system's sources.
+func (t *txn) capabilities(needs map[string][]string, codename, lists string, sim *simConfig) error {
 	srcs := capability.System("/etc/apt")
-	capability.Resolve(srcs, t.listsDir()) // sources naming stable count as the release's
+	capability.Resolve(srcs, lists) // sources naming stable count as the release's
 	compText, added := capability.ComponentsSource(srcs, codename)
 	_, compInstalled := t.inst[capability.Components]
 	var extra []string
@@ -136,19 +136,48 @@ func repoPackages(q *catalog.Repository, rs map[string]*catalog.Recipe, using ma
 	return pkgs
 }
 
-// key, when given, comes from the installed keyring; otherwise it is fetched
-// live. Either is checked by fingerprint (ADR 0013).
-func (t *txn) repository(q *catalog.Repository, pkgs []string, key []byte, users string, sim *simConfig) (refusal [2]string, err error) {
-	host := capability.Host(q.URI)
-	if s := capability.UsedBy(capability.System("/etc/apt"), host); s != nil {
-		return [2]string{host + " is already configured outside dovy", s.File + "; remove it, then try again"}, nil
-	}
-	if key == nil {
-		if key, err = fetch.Bytes(q.KeyURL, 1<<20); err != nil {
-			return refusal, err
+// repositories are those the recipes named in using take packages from, sorted by
+// name, with those recipes.
+func repositories(rs map[string]*catalog.Recipe, using []string) (qs []*catalog.Repository, users map[*catalog.Repository][]string) {
+	users = map[*catalog.Repository][]string{}
+	for _, name := range using {
+		if r := rs[name]; r != nil && r.Repo != nil && !r.Repo.Repack && !contains(users[r.Repo], name) {
+			if users[r.Repo] == nil {
+				qs = append(qs, r.Repo)
+			}
+			users[r.Repo] = append(users[r.Repo], name)
 		}
 	}
-	k, err := pgp.Read(key)
+	sort.Slice(qs, func(i, j int) bool { return qs[i].Name < qs[j].Name })
+	return qs, users
+}
+
+type keyOf func() ([]byte, error)
+
+// liveKeys fetches the repositories' keys in parallel; a key is waited for when
+// used.
+func liveKeys(qs []*catalog.Repository) map[*catalog.Repository]keyOf {
+	keys := map[*catalog.Repository]keyOf{}
+	for _, q := range qs {
+		get := sync.OnceValues(func() ([]byte, error) { return fetch.Bytes(q.KeyURL, 1<<20) })
+		go get()
+		keys[q] = get
+	}
+	return keys
+}
+
+// repository plans q's capability package. key is live or from the installed
+// keyring; either is checked by fingerprint (ADR 0013).
+func (t *txn) repository(q *catalog.Repository, pkgs []string, key keyOf, users string, sim *simConfig) (refusal [2]string, err error) {
+	host := capability.Host(q.URI)
+	if s := capability.UsedBy(capability.System("/etc/apt"), host); s != nil {
+		return [2]string{host + " is already configured outside dovy", s.File + "; remove it, then retry"}, nil
+	}
+	b, err := key()
+	if err != nil {
+		return refusal, err
+	}
+	k, err := pgp.Read(b)
 	if err != nil {
 		return [2]string{"vendor key unreadable", err.Error()}, nil
 	}
@@ -206,7 +235,7 @@ func (t *txn) leaveI386(stubs []string) error {
 		f := strings.Split(l, "\t")
 		if len(f) == 2 && strings.HasSuffix(f[0], ":i386") {
 			t.final[f[0]] = true
-			if strings.HasPrefix(f[1], "ii") && !t.unused[f[0]] {
+			if isInstalled(f[1]) && !t.unused[f[0]] {
 				if _, gone := t.removing[f[0]]; !gone {
 					i386 = append(i386, f[0])
 				}
@@ -214,7 +243,7 @@ func (t *txn) leaveI386(stubs []string) error {
 		}
 	}
 	if len(i386) == 0 {
-		return nil
+		return t.noNewI386(stubs)
 	}
 	// Anything else apt would remove with them is the user's: i386 stays.
 	trial := append(append([]string{}, t.request...), suffix(i386, "-")...)
@@ -222,14 +251,7 @@ func (t *txn) leaveI386(stubs []string) error {
 	if err != nil {
 		return err
 	}
-	var needed []string
-	for _, x := range apt.Parse(sim) {
-		if (x.Op == "Remv" || x.Op == "Purg") && !strings.HasSuffix(x.Name, ":i386") && !t.unused[x.Name] {
-			if _, ok := t.removing[x.Name]; !ok {
-				needed = append(needed, x.Name)
-			}
-		}
-	}
+	needed := removedToo(apt.Parse(sim), t.actions)
 	if len(needed) > 0 {
 		for _, p := range i386 {
 			delete(t.final, p)
@@ -241,7 +263,54 @@ func (t *txn) leaveI386(stubs []string) error {
 		t.removing[p] = "i386, purged"
 	}
 	t.request = trial
+	return t.noNewI386(stubs)
+}
+
+// noNewI386 keeps i386 packages from coming as others go: the i386 ones are
+// purged after the transaction, so in it apt could still add what a package
+// brought back recommends.
+func (t *txn) noNewI386(stubs []string) error {
+	for round := 0; round < rounds; round++ {
+		args := append([]string{"install"}, t.flags()...)
+		out, err := apt.Simulate(t.opts, append(append(args, stubs...), t.before()...)...)
+		if err != nil {
+			return err
+		}
+		more := newI386(apt.Parse(out))
+		if len(more) == 0 {
+			return nil
+		}
+		t.request = append(t.request, suffix(more, "-")...)
+	}
 	return nil
+}
+
+// newI386 are the i386 packages a plan installs that were not there.
+func newI386(plan []apt.Action) []string {
+	var names []string
+	for _, x := range plan {
+		if x.Op == "Inst" && x.Old == "" && strings.HasSuffix(x.Name, ":i386") {
+			names = append(names, x.Name)
+		}
+	}
+	return names
+}
+
+// removedToo are the packages of other architectures than i386 that plan removes
+// and before did not.
+func removedToo(plan, before []apt.Action) []string {
+	gone := func(x apt.Action) bool { return x.Op == "Remv" || x.Op == "Purg" }
+	going := map[string]bool{}
+	for _, x := range before {
+		going[x.Name] = going[x.Name] || gone(x)
+	}
+	var names []string
+	for _, x := range plan {
+		if gone(x) && !going[x.Name] && !strings.HasSuffix(x.Name, ":i386") {
+			names = append(names, x.Name)
+		}
+	}
+	return names
 }
 
 func suffix(names []string, s string) []string {
@@ -258,19 +327,16 @@ func pkgName(arg string) string {
 	return strings.TrimSuffix(n, "-")
 }
 
-// offer is what a repacked repository has for a recipe, read from its
-// signed index: the version, and where the .deb is with its size and sha256.
+// offer is a recipe's package in a repacked repository, from its signed index.
 type offer struct {
-	Version, URL, SHA256 string
-	Size                 int64
-	Refusal              [2]string // why it cannot be used; Version is then ""
+	Version, URL, SHA256, Control string
+	Size                          int64
+	Refusal                       [2]string // why it cannot be used; Version is then ""
 }
 
-// offers reads each repacked repository once, all of them at once (network
-// bound), and downloads nothing: a package is fetched only to be installed.
-// The repository is read as the user through a temporary apt configuration,
-// never added to the system's apt (ADR 0014).
-func (t *txn) offers(rs []*catalog.Recipe) (map[string]offer, error) {
+// readOffers reads each repacked repository once, in parallel, and downloads no
+// package. It uses a temporary apt configuration, never the system's (ADR 0014).
+func (t *txn) readOffers(rs []*catalog.Recipe) (map[string]offer, error) {
 	byRepo := map[*catalog.Repository][]*catalog.Recipe{}
 	for _, r := range rs {
 		byRepo[r.Repo] = append(byRepo[r.Repo], r)
@@ -286,7 +352,10 @@ func (t *txn) offers(rs []*catalog.Recipe) (map[string]offer, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
-				errs[q.Name] = err
+				errs[q.Name], got = err, map[string]offer{}
+				for _, r := range who {
+					got[r.Name] = offer{Refusal: [2]string{err.Error(), ""}}
+				}
 			}
 			for n, o := range got {
 				out[n] = o
@@ -310,7 +379,7 @@ func (t *txn) readRepo(q *catalog.Repository, rs []*catalog.Recipe) (map[string]
 		return out, nil
 	}
 	if s := capability.UsedBy(capability.System("/etc/apt"), host); s != nil {
-		return refuse(host+" is already configured outside dovy", s.File+"; remove it, then try again")
+		return refuse(host+" is already configured outside dovy", s.File+"; remove it, then retry")
 	}
 	b, err := fetch.Bytes(q.KeyURL, 1<<20)
 	if err != nil {
@@ -344,13 +413,16 @@ func (t *txn) readRepo(q *catalog.Repository, rs []*catalog.Recipe) (map[string]
 		"-o", "Dir::State::status=/dev/null",
 		"-o", "Dir::Cache=" + filepath.Join(dir, "cache"), "-o", "Debug::NoLocking=1"}
 	run := func(tool string, args ...string) (string, error) {
-		b, err := exec.Command(tool, append(append([]string{}, opts...), args...)...).CombinedOutput()
-		if err != nil {
-			return "", fmt.Errorf("%s repository: %s %s: %s", q.Name, tool, args[0], strings.TrimSpace(string(b)))
+		var out, errb bytes.Buffer
+		cmd := exec.Command(tool, append(append([]string{}, opts...), args...)...)
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("%s repository: %s", q.Name, apt.Errors(errb.String(), err))
 		}
-		return string(b), nil
+		return out.String(), nil
 	}
-	if _, err := run("apt-get", "update"); err != nil {
+	// No answer is an error here, not a warning about old lists.
+	if _, err := run("apt-get", "update", "-o", "APT::Update::Error-Mode=any", "-o", "Acquire::Languages=none"); err != nil {
 		return nil, err
 	}
 	for _, r := range rs {
@@ -367,30 +439,43 @@ func (t *txn) readRepo(q *catalog.Repository, rs []*catalog.Recipe) (map[string]
 			return nil, fmt.Errorf("%s repository: %s: %w", q.Name, r.Name, err)
 		}
 		if apt.Compare(o.Version, r.Version) < 0 {
-			o = offer{Refusal: [2]string{"the repository offers " + o.Version + ", older than the reviewed " + r.Version, host}}
+			o = offer{Refusal: [2]string{"repository offers " + o.Version + ", older than the reviewed " + r.Version, host}}
 		}
 		out[r.Name] = o
 	}
 	return out, nil
 }
 
-// parseOffer reads the index entry (apt-cache show: Version, Size, SHA256)
-// and the URL apt-get --print-uris gives ("'url' file size HASH:value"; its
-// hash is the strongest the index has, such as SHA512, so it is not used).
+// parseOffer reads the index entry (apt-cache show) and the URL from apt-get
+// --print-uris ("'url' file size HASH:value"). That hash is the strongest the
+// index has, such as SHA512, so it is not used.
 func parseOffer(show, uris string) (offer, error) {
 	var o offer
+	index := false // in a field the index adds to the package's own
 	for _, l := range strings.Split(show, "\n") {
-		if l == "" && o.Version != "" { // the first entry only
-			break
+		if l == "" {
+			if o.Version != "" { // the first entry only
+				break
+			}
+			continue
 		}
-		k, v, _ := strings.Cut(l, ": ")
-		switch k {
-		case "Version":
-			o.Version = strings.TrimSpace(v)
-		case "Size":
-			o.Size, _ = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		case "SHA256":
-			o.SHA256 = strings.TrimSpace(v)
+		if l[0] != ' ' && l[0] != '\t' {
+			k, v, _ := strings.Cut(l, ":")
+			index = true
+			switch v = strings.TrimSpace(v); k {
+			case "Size":
+				o.Size, _ = strconv.ParseInt(v, 10, 64)
+			case "SHA256":
+				o.SHA256 = v
+			case "Filename", "MD5sum", "SHA1", "SHA512", "Description-md5":
+			case "Version":
+				o.Version, index = v, false
+			default:
+				index = false
+			}
+		}
+		if !index {
+			o.Control += l + "\n"
 		}
 	}
 	for _, l := range strings.Split(uris, "\n") {
@@ -407,16 +492,17 @@ func parseOffer(show, uris string) (offer, error) {
 	return o, nil
 }
 
+// accept has r planned, and later built, from its repository's package.
+func (t *txn) accept(r *catalog.Recipe, o offer) {
+	if t.vendor == nil {
+		t.vendor = map[string]offer{}
+	}
+	t.vendor[r.Name] = o
+	t.versions[r.Package()] = t.dovyVersion(r, o)
+	t.src.offered(r.Name, o)
+}
+
 // dovyVersion is the version a repack of o installs as (ADR 0010).
 func (t *txn) dovyVersion(r *catalog.Recipe, o offer) string {
 	return fmt.Sprintf("%s-%d~dovy%d", o.Version, r.Rev(), t.release)
-}
-
-// repack downloads o, checked by its sha256, and restamps it.
-func (t *txn) repack(r *catalog.Recipe, o offer, cache string) (string, error) {
-	p, err := fetch.GetSized(o.URL, o.SHA256, o.Size, filepath.Join(cache, "vendor", r.Repo.Name))
-	if err != nil {
-		return "", err
-	}
-	return build.Repack(r, p, t.dovyVersion(r, o), cache)
 }

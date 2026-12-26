@@ -31,63 +31,28 @@ type app struct {
 	in        io.Reader                         // answers to Continue?
 	root      repo.Root                         // runs a command as root
 
+	// A run makes its plan again when apt's packages changed since.
+	round  int             // which plan this is, from 1
+	agreed string          // the plan the user said yes to
+	made   map[string]made // what was built for it: recipe -> package
+
 	// Live line state, written by other goroutines.
-	wait  *ui.Live               // while planning
-	step  atomic.Pointer[string] // planning step
-	file  atomic.Pointer[string] // file being fetched, from fetch.Progress
-	got   atomic.Int64           // its bytes so far
-	total atomic.Int64           // its size, or -1
-	pct   atomic.Int64           // apt's progress, in hundredths of a percent
-	dl    atomic.Bool            // that step is a download
-	pkg   atomic.Pointer[string] // package apt is on
+	wait   *ui.Live               // while planning
+	step   atomic.Pointer[string] // planning step
+	moving transfer               // files being fetched, from fetch.Progress
+	pct    atomic.Int64           // apt's progress, in hundredths of a percent
+	dl     atomic.Bool            // that step is a download
+	pkg    atomic.Pointer[string] // package apt is on
 }
 
 func (a *app) planning() func() {
 	a.at("reading packages")
-	a.file.Store(nil)
-	var m ui.Meter
-	// No clock: planning has no known length, and a count-up says nothing.
-	a.wait = a.out.Live(ui.Cyan, "Planning", func(l *ui.Live) (string, string) {
-		if text, ok := a.downloading(&m); ok { // a vendor package fetched to plan it
-			return text, ""
-		}
-		return *a.step.Load(), ""
-	})
+	// No clock: planning has no known length.
+	a.wait = a.out.Live(ui.Cyan, "Planning", func(*ui.Live) (string, string) { return *a.step.Load(), "" })
 	return a.wait.Stop
 }
 
 func (a *app) at(step string) { a.step.Store(&step) }
-
-// downloading is the file fetch.Get is on, drawn as every download is.
-func (a *app) downloading(m *ui.Meter) (string, bool) {
-	f := a.file.Load()
-	if f == nil || *f == "" {
-		return "", false
-	}
-	return ui.Download(m, *f, a.got.Load(), a.total.Load(), time.Now()), true
-}
-
-// progress is the fetch.Progress callback.
-func (a *app) progress(url string, got, total int64) {
-	name := filepath.Base(url)
-	a.got.Store(got)
-	a.total.Store(total)
-	a.file.Store(&name)
-	if total > 0 && got >= total { // done: the step shows again
-		a.file.Store(nil)
-	}
-}
-
-func (a *app) fetching(url string) *ui.Live {
-	name := filepath.Base(url)
-	a.file.Store(nil)
-	a.got.Store(0)
-	a.total.Store(-1)
-	var m ui.Meter
-	return a.out.Live(ui.Green, "Fetching", func(l *ui.Live) (string, string) {
-		return ui.Download(&m, name, a.got.Load(), a.total.Load(), time.Now()), ""
-	})
-}
 
 // stepping draws apt's progress. A download step with a known size (bytes
 // apt fetches) also shows bytes, speed and time left in bytes.
@@ -117,7 +82,7 @@ func newApp(out, errs *ui.UI) (*app, error) {
 	signers := catalog.Signers(catalog.KeysDir, func(s string) { errs.Say(ui.Yellow, "Warning:", s) })
 	a := &app{out: out, errs: errs, dir: dir, url: catalog.URL, signers: signers,
 		installed: installed, in: os.Stdin, root: repo.Sudo}
-	fetch.Progress = a.progress
+	fetch.Progress = a.moving.at
 	return a, nil
 }
 
@@ -129,7 +94,7 @@ func installed() (map[string]string, error) {
 	m := map[string]string{}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\t")
-		if len(f) == 3 && f[0] != "" && strings.HasPrefix(f[2], "ii") {
+		if len(f) == 3 && f[0] != "" && isInstalled(f[2]) {
 			m[f[0]] = f[1]
 		}
 	}
@@ -169,9 +134,11 @@ func (a *app) load() (map[string]*catalog.Recipe, int) {
 	return rs, exitOK
 }
 
-// verified is the one line saying which catalog release a run uses, its
-// signature checked.
+// verified prints the catalog release in use, its signature checked.
 func (a *app) verified(more string) {
+	if a.round > 1 { // said already
+		return
+	}
 	tag, _ := catalog.Tag(a.dir)
 	fmt.Fprintln(a.out.Out, a.out.Paint(ui.Green, "Catalog verified:")+" "+tag+"."+more)
 }
@@ -181,7 +148,7 @@ func (a *app) update() int {
 	c, err := catalog.Update(a.dir, a.url, a.signers)
 	l.Stop()
 	if err != nil {
-		sys, next := "unchanged; the previous catalog is kept", "check the network, then: dovy update"
+		sys, next := "unchanged; previous catalog kept", "check the network, then: dovy update"
 		if _, e := os.Stat(a.dir); e != nil {
 			sys = "unchanged; no catalog yet"
 		}
@@ -257,8 +224,7 @@ func (a *app) rows() ([]row, int) {
 	return out, exitOK
 }
 
-// gone reports a local-build whose files are no longer there: what is
-// installed stays as it is.
+// gone reports a local-build whose files are gone: what is installed stays.
 func gone(r *catalog.Recipe) bool { return r.Kind == catalog.LocalBuild && r.Input == "" }
 
 // offered is the version the catalog offers for r; "" when its files are gone.
@@ -269,15 +235,15 @@ func offered(r *catalog.Recipe) string {
 	return r.Upstream()
 }
 
-// newer is the version the catalog offers over the installed v; "" when
-// none. A repacked recipe's version is the oldest it accepts (ADR 0014):
-// anything at least that is current, and newer ones come with dovy upgrade.
+// newer is the version the catalog offers over the installed v; "" when none. A
+// repacked recipe's version is the oldest it accepts (ADR 0014), so a newer one
+// is current. A dovy newer than its recipe stays too.
 func newer(r *catalog.Recipe, v string) string {
 	want := offered(r)
 	switch {
 	case want == "" || upstream(v) == want:
 		return ""
-	case r.Repo != nil && r.Repo.Repack && apt.Compare(upstream(v), want) >= 0:
+	case (r.Name == "dovy" || r.Repo != nil && r.Repo.Repack) && apt.Compare(upstream(v), want) >= 0:
 		return ""
 	}
 	return want
@@ -311,8 +277,7 @@ func (a *app) list(args []string) int {
 	if code != exitOK {
 		return code
 	}
-	// Plain list: what is installed, the list that stays short as the
-	// catalog grows; --installed is kept as its old name.
+	// Plain list: installed recipes. --installed is its old name.
 	filter := "--installed"
 	if len(args) == 1 {
 		filter = args[0]
@@ -344,10 +309,9 @@ func (a *app) list(args []string) int {
 				break
 			}
 		}
-		hints = append(hints, "More: dovy search <word>, or the whole catalog: dovy list --all")
+		hints = append(hints, "More: dovy search <word>, dovy list --all")
 	}
-	// Hints are for people: on a terminal only. A script reading the list
-	// (awk over its rows) gets the table and nothing after it.
+	// Hints on a terminal only: scripts read the table.
 	if len(hints) > 0 && a.out.Wrap {
 		a.out.Blank()
 		for _, h := range hints {
@@ -357,8 +321,7 @@ func (a *app) list(args []string) int {
 	return exitOK
 }
 
-// searchRank: most relevant first, the name itself, names starting with the
-// word, names holding it, then descriptions; -1 for no match.
+// searchRank: name, name prefix, part of the name, description; -1 for no match.
 func searchRank(r row, w string) int {
 	switch {
 	case r.name == w:
@@ -438,7 +401,7 @@ func (a *app) show(args []string) int {
 		return exitOK
 	case "--diff":
 		if _, ok := inst[name]; !ok {
-			a.errs.Fail(name+" is not installed; nothing to compare", "unchanged", "dovy show "+name+" --recipe", "")
+			a.errs.Fail(name+" is not installed", "unchanged", "dovy show "+name+" --recipe", "")
 			return exitFailed
 		}
 		return a.diff(rs[name])
@@ -490,7 +453,7 @@ func source(r *catalog.Recipe) string {
 	case len(r.Members) > 0:
 		return "bundle: " + strings.Join(r.Members, " ")
 	case r.Local != nil:
-		return "your files: " + strings.Join(r.Local.Match, ", ") + " in " + r.Local.Path
+		return "local files: " + strings.Join(r.Local.Match, ", ") + " in " + r.Local.Path
 	}
 	return "files only"
 }
@@ -514,13 +477,12 @@ func (a *app) diff(r *catalog.Recipe) int {
 		fmt.Fprintln(a.out.Out, "No changes since install ("+cur+").")
 		return exitOK
 	}
-	tmp, err := os.MkdirTemp("", "dovy-")
+	tmp, err := workdir()
 	if err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
 		return exitFailed
 	}
 	defer os.RemoveAll(tmp)
-	track(tmp)
 	old := filepath.Join(tmp, "catalog")
 	if err := catalog.Fetch(old, a.url, was, a.signers); err != nil {
 		a.errs.Fail("release "+was+": "+err.Error(), "unchanged", "check the network, then: dovy show "+r.Name+" --diff", "")

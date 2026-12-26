@@ -63,7 +63,7 @@ func (a *app) install(args []string) int {
 	}
 	reinstall, restore := contains(opts, "--reinstall"), contains(opts, "--restore-config")
 	retry := "dovy install " + strings.Join(args, " ")
-	if code := a.unfinished(); code != exitOK {
+	if code := a.unfinished("install", args); code != exitOK {
 		return code
 	}
 	rs, code := a.load()
@@ -83,7 +83,7 @@ func (a *app) install(args []string) int {
 		_, err = capability.Codename("/etc/os-release")
 	}
 	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "dovy runs on Debian stable", "")
+		a.errs.Fail(err.Error(), "unchanged", "Debian stable is required", "")
 		return exitFailed
 	}
 	codename, _ := capability.Codename("/etc/os-release")
@@ -105,8 +105,19 @@ func (a *app) install(args []string) int {
 		a.errs.Refuse(strings.Join(refused, ", "), why, "")
 		return exitRefused
 	}
+	cache, err := build.CacheDir()
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
+		return exitFailed
+	}
+	tmp, err := workdir()
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+		return exitFailed
+	}
+	defer os.RemoveAll(tmp)
 	t := &txn{verb: "install", options: opts, restoring: restore, release: release, versions: map[string]string{}, caps: map[string]bool{},
-		removing: map[string]string{}, down: map[string]bool{}, inst: inst}
+		removing: map[string]string{}, down: map[string]bool{}, inst: inst, tmp: tmp, src: newSources(cache, tmp), recipes: rs}
 	needs := map[string][]string{} // capability -> recipes
 	// A bundle member whose other half is installed or asked for is skipped:
 	// the user's choice stands.
@@ -117,6 +128,8 @@ func (a *app) install(args []string) int {
 		}
 	}
 	var kept []*catalog.Recipe
+	var fromBackports []string
+	t.suite = codename + "-backports"
 	for _, r := range order {
 		skip := ""
 		if b := member[r.Name]; b != "" && !contains(names, r.Name) {
@@ -133,7 +146,11 @@ func (a *app) install(args []string) int {
 		kept = append(kept, r)
 	}
 	order = kept
+	current := t.current(order, byRecipe, func(name string) bool { return reinstall && contains(names, name) })
 	for _, r := range order {
+		if current[r.Name] {
+			continue
+		}
 		if build.Sourced(r) {
 			if err := sandbox.Check(); err != nil {
 				a.errs.Refuse(r.Name, err.Error(), "")
@@ -146,8 +163,13 @@ func (a *app) install(args []string) int {
 		}
 		v := deb.Version(r, release)
 		again := false // installed as the catalog has it: only --reinstall goes on
-		if p, ok := byRecipe[r.Name]; ok && inst[p].Version == v {
-			if !reinstall || !contains(names, r.Name) {
+		wanted := reinstall && contains(names, r.Name)
+		p, ok := byRecipe[r.Name]
+		if ok && wanted && r.Repo != nil && r.Repo.Repack && apt.Compare(inst[p].Version, v) > 0 {
+			v = inst[p].Version // the catalog names the oldest it takes (ADR 0014)
+		}
+		if ok && inst[p].Version == v {
+			if !wanted {
 				continue
 			}
 			again = true
@@ -158,21 +180,21 @@ func (a *app) install(args []string) int {
 			return exitRefused
 		}
 		t.names = append(t.names, r.Name)
-		if build.Sourced(r) {
+		x := capability.Expand(r, rs, codename)
+		t.replace(x, byRecipe, inst)
+		if again {
+			t.again(r, v, inst)
+		}
+		if build.Sourced(r) && !t.fromRepo[r.Name] {
 			why := "network off"
 			if r.Network != "" {
 				why = "network: " + r.Network
 			}
 			item := "built from source in the sandbox"
 			if r.Local != nil {
-				item, why = "built from your files in the sandbox", r.Local.Path+", read only; "+why
+				item, why = "built from local files in the sandbox", r.Local.Path+", read only; "+why
 			}
 			t.system = append(t.system, ui.Pair{Item: item, Reason: r.Name + " (" + why + ")"})
-		}
-		x := capability.Expand(r, rs, codename)
-		t.replace(x, byRecipe, inst)
-		if again {
-			t.again(r, v, inst)
 		}
 		t.build = append(t.build, x)
 		t.versions[r.Package()] = v
@@ -183,9 +205,7 @@ func (a *app) install(args []string) int {
 			needs[c] = append(needs[c], r.Name)
 		}
 		if r.Backports && !again { // a reinstall installs dovy's package only
-			for _, p := range r.Packages {
-				t.request = append(t.request, p+"/"+codename+"-backports")
-			}
+			fromBackports = append(fromBackports, r.Packages...)
 		}
 	}
 	if len(t.build) == 0 {
@@ -193,51 +213,41 @@ func (a *app) install(args []string) int {
 		return exitOK
 	}
 	t.sbNotes = secureBoot(t.build)
-	tmp, err := os.MkdirTemp("", "dovy-")
+
+	// Everything is asked of the network in parallel: apt's lists, sizes, control
+	// files, vendors' repositories and keys. No package is downloaded yet.
+	lists, err := a.refresh(tmp)
 	if err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
 		return exitFailed
 	}
-	defer os.RemoveAll(tmp)
-	track(tmp)
-	t.tmp = tmp
-
-	// Capabilities are built from the system's sources; vendor repository keys
-	// are checked now.
-	t.inst = inst
-	a.at("sources")
-	sim := newSimConfig()
-	if err := t.capabilities(needs, codename, sim); err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: "+retry, "")
-		return exitFailed
-	}
+	defer lists.stop()
 	using := map[string]bool{} // recipes installed or coming
 	for r := range byRecipe {
 		using[r] = true
 	}
-	users := map[*catalog.Repository][]string{}
-	for _, r := range order {
-		if r.Repo != nil && !r.Repo.Repack && contains(t.names, r.Name) {
-			using[r.Name] = true
-			users[r.Repo] = append(users[r.Repo], r.Name)
+	var vendor []*catalog.Recipe // repacked: planned as themselves (ADR 0014)
+	for _, x := range t.build {
+		using[x.Name] = true
+		switch {
+		case t.fromRepo[x.Name]:
+		case x.Repo != nil && x.Repo.Repack:
+			vendor = append(vendor, rs[x.Name])
+		default:
+			t.src.look(x)
 		}
 	}
-	// Repacked packages are downloaded and repacked now, then planned as
-	// themselves (ADR 0014).
-	var vendor []*catalog.Recipe
-	for _, r := range order {
-		if r.Repo != nil && r.Repo.Repack && contains(t.names, r.Name) && !t.fromRepo[r.Name] {
-			vendor = append(vendor, r)
-		}
+	qs, users := repositories(rs, t.names)
+	keys := liveKeys(qs)
+	a.at("sources")
+	sim := newSimConfig()
+	if err := t.capabilities(needs, codename, lists.known(), sim); err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: "+retry, "")
+		return exitFailed
 	}
 	if len(vendor) > 0 {
-		cache, err := build.CacheDir()
-		if err != nil {
-			a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
-			return exitFailed
-		}
 		a.at("reading vendor repositories")
-		offers, err := t.offers(vendor)
+		offers, err := t.readOffers(vendor)
 		if err != nil {
 			a.errs.Fail(err.Error(), "unchanged", "check the network, then: "+retry, "")
 			return exitFailed
@@ -248,37 +258,28 @@ func (a *app) install(args []string) int {
 				a.errs.Refuse(r.Name, o.Refusal[0], o.Refusal[1])
 				return exitRefused
 			}
-			a.at("repacking " + r.Name)
-			d, err := t.repack(r, o, cache)
-			if err != nil {
-				a.errs.Fail(err.Error(), "unchanged", "check the network, then: "+retry, "")
-				return exitFailed
-			}
-			if t.prebuilt == nil {
-				t.prebuilt = map[string]string{}
-			}
-			t.prebuilt[r.Name] = d
-			t.versions[r.Package()] = t.dovyVersion(r, o)
+			t.accept(r, o)
 			t.system = append(t.system, ui.Pair{Item: capability.Host(r.Repo.URI) + ", repacked", Reason: r.Name})
 		}
 	}
-	for q, who := range users {
-		refusal, err := t.repository(q, repoPackages(q, rs, using), nil, strings.Join(who, ", "), sim)
+	for _, q := range qs {
+		refusal, err := t.repository(q, repoPackages(q, rs, using), keys[q], strings.Join(users[q], ", "), sim)
 		if err != nil {
 			a.errs.Fail(err.Error(), "unchanged", "check the network, then: "+retry, "")
 			return exitFailed
 		}
 		if refusal[0] != "" {
-			a.errs.Refuse(strings.Join(who, " "), refusal[0], refusal[1])
+			a.errs.Refuse(strings.Join(users[q], " "), refusal[0], refusal[1])
 			return exitRefused
 		}
 	}
-	if !sim.empty() {
-		a.at("reading new sources")
-		if err := t.withConfig(sim); err != nil {
-			a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: "+retry, "")
-			return exitFailed
-		}
+	if err := a.withConfig(t, lists, sim); err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: "+retry, "")
+		return exitFailed
+	}
+
+	if len(fromBackports) > 0 {
+		t.toBackports(fromBackports)
 	}
 
 	// Pairs: the other half goes; its backports packages return to stable
@@ -317,7 +318,7 @@ func inherit(x *catalog.Recipe, replaced string) []string {
 	}
 	for _, e := range splitList(replaced) {
 		f := strings.Fields(e)
-		if len(f) == 2 && contains(x.Replaces, f[0]) && !have[f[0]] {
+		if len(f) == 2 && contains(x.Replaces, strings.TrimSuffix(f[0], ":i386")) && !have[f[0]] {
 			have[f[0]] = true
 			out = append(out, e)
 		}
@@ -357,25 +358,18 @@ func (t *txn) again(r *catalog.Recipe, v string, inst map[string]pkgInfo) {
 		return
 	}
 	t.fromRepo[r.Name] = true
-	if t.prebuilt == nil {
-		t.prebuilt = map[string]string{}
-	}
-	t.prebuilt[r.Name] = copies[r.Package()]
+	t.prebuild(r.Name, copies[r.Package()])
 	for name, d := range copies {
-		if name == r.Package() {
-			continue
+		if name != r.Package() {
+			t.part(name, v, d)
 		}
-		if t.parts == nil {
-			t.parts = map[string]string{}
-		}
-		t.parts[name], t.versions[name] = d, v
 	}
 }
 
 // An edited config file is moved to <file>.dpkg-old before apt runs; dpkg
 // recreates every missing one.
 func (t *txn) restoreConfig(r *catalog.Recipe, pkgs []string) {
-	_, edited := verify(pkgs)
+	_, edited, _ := verify(pkgs)
 	if len(edited) == 0 {
 		return
 	}
@@ -391,7 +385,14 @@ func (t *txn) replace(r *catalog.Recipe, byRecipe map[string]string, inst map[st
 		return
 	}
 	manual := manualPkgs()
+	var names []string
 	for _, p := range r.Replaces {
+		names = append(names, p)
+		if p != r.Package() {
+			names = append(names, p+":i386") // conflicts and replacements hold for every architecture
+		}
+	}
+	for _, p := range names {
 		i, ok := installedAs(inst, p) // a Multi-Arch: same package is name:amd64 to dpkg
 		if !ok || i.Recipe != "" {
 			continue
@@ -412,9 +413,12 @@ func (t *txn) replace(r *catalog.Recipe, byRecipe map[string]string, inst map[st
 // Manual ones stay surprises.
 func (t *txn) expectWith(r *catalog.Recipe, inst map[string]pkgInfo) {
 	manual := manualPkgs()
-	for _, p := range r.Packages {
-		if _, ok := installedAs(inst, p); ok && !manual[p] && t.removing[p] == "" {
-			t.removing[p] = "with " + r.Name
+	for _, name := range r.Packages {
+		// Where a package of r replaced an i386 one, apt took its i386 copy.
+		for _, p := range []string{name, name + ":i386"} {
+			if _, ok := installedAs(inst, p); ok && !manual[p] && t.removing[p] == "" {
+				t.removing[p] = "with " + r.Name
+			}
 		}
 	}
 }
@@ -423,6 +427,17 @@ func (t *txn) expectWith(r *catalog.Recipe, inst map[string]pkgInfo) {
 var manualPkgs = sync.OnceValue(func() map[string]bool {
 	m := map[string]bool{}
 	if out, err := exec.Command("apt-mark", "showmanual").Output(); err == nil {
+		for _, n := range strings.Fields(string(out)) {
+			m[n] = true
+		}
+	}
+	return m
+})
+
+// The packages on hold, as apt names them; also ones kept from being installed.
+var heldPkgs = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	if out, err := exec.Command("apt-mark", "showhold").Output(); err == nil {
 		for _, n := range strings.Fields(string(out)) {
 			m[n] = true
 		}
@@ -457,12 +472,15 @@ func (t *txn) leaveBackports(pinned, others []string, inst map[string]pkgInfo, l
 		if leaving[p] { // unused once the recipe goes: removed, named
 			t.removing[p] = "from backports"
 			t.request = append(t.request, p+"-")
-			continue
-		}
-		if manual[p] && !contains(pinned, p) {
+		} else if manual[p] && !contains(pinned, p) {
 			continue // the user's own backports package
+		} else {
+			pkgs = append(pkgs, p)
 		}
-		pkgs = append(pkgs, p)
+		// Both architectures need one version, and an i386 copy may stay alone.
+		if o, ok := inst[p+":i386"]; ok && strings.Contains(o.Version, "~bpo") && !leaving[p+":i386"] {
+			pkgs = append(pkgs, p+":i386")
+		}
 	}
 	stable := apt.Stable(t.opts, pkgs)
 	for _, p := range pkgs {
@@ -529,6 +547,31 @@ func pkgArgs(m map[string]string) []string {
 	return s
 }
 
+// current are the repacked recipes among rs installed at their vendor's version.
+// The catalog's version is only the oldest accepted (ADR 0014).
+func (t *txn) current(rs []*catalog.Recipe, byRecipe map[string]string, again func(name string) bool) map[string]bool {
+	var ask []*catalog.Recipe
+	for _, r := range rs {
+		if p, ok := byRecipe[r.Name]; ok && r.Repo != nil && r.Repo.Repack && !again(r.Name) &&
+			apt.Compare(t.inst[p].Version, deb.Version(r, t.release)) > 0 {
+			ask = append(ask, r)
+		}
+	}
+	if len(ask) == 0 {
+		return nil
+	}
+	offers, _ := t.readOffers(ask) // an error is in the offers it concerns
+	is := map[string]bool{}
+	for _, r := range ask {
+		o := offers[r.Name]
+		if o.Refusal[0] != "" {
+			t.notices = append(t.notices, ui.Pair{Item: r.Name, Reason: "vendor check failed, kept: " + o.Refusal[0]})
+		}
+		is[r.Name] = o.Refusal[0] != "" || apt.Compare(t.dovyVersion(r, o), t.inst[byRecipe[r.Name]].Version) <= 0
+	}
+	return is
+}
+
 // aptLine tidies status-channel lines and shows anything else a package prints.
 func (a *app) aptLine(versions map[string]string, warnings *[]string) func(string) {
 	last := ""
@@ -539,6 +582,10 @@ func (a *app) aptLine(versions map[string]string, warnings *[]string) func(strin
 		last = verb + text
 	}
 	return func(l string) {
+		if who, ok := apt.Holder(l); ok {
+			say(ui.Yellow, "Waiting:", "apt is in use by "+who)
+			return
+		}
 		if s, ok := apt.ParseStatus(l); ok {
 			if s.Percent >= 0 && s.Download == a.dl.Load() { // the live line's bar
 				a.pct.Store(int64(s.Percent * 100))
@@ -562,9 +609,8 @@ func (a *app) aptLine(versions map[string]string, warnings *[]string) func(strin
 			return
 		}
 		if f, ok := apt.ParseFetch(l); ok {
-			// Only what changes is kept: a source refreshed, a package
-			// downloaded, an error. Unchanged sources and dovy's own
-			// repository show on the live line only.
+			// Only changes are printed: refreshed sources, downloads, errors. The rest
+			// shows on the live line.
 			if f.Package {
 				name, _, _ := strings.Cut(f.Text, " ")
 				a.pkg.Store(&name)
@@ -584,18 +630,26 @@ func (a *app) aptLine(versions map[string]string, warnings *[]string) func(strin
 			}
 			return
 		}
+		if s, ok := strings.CutPrefix(l, "Ctrl-C: "); ok {
+			say(ui.Yellow, "Ctrl-C:", s)
+			return
+		}
+		if w, ok := apt.Warning(l); ok {
+			say(ui.Yellow, "Warning:", w)
+			return
+		}
 		if strings.HasPrefix(l, "debconf: ") && warnings != nil {
 			*warnings = append(*warnings, l) // a question answered with its default
 		}
 		if !apt.Chatter(l) {
-			a.out.Raw(l)
+			a.out.Tool(l)
 		}
 	}
 }
 
 func notInstalled(pkg string) bool {
 	out, _ := exec.Command("dpkg-query", "-W", "-f", "${db:Status-Abbrev}", pkg).Output()
-	return !strings.HasPrefix(string(out), "ii")
+	return !isInstalled(string(out))
 }
 
 // rebootNotice: the packages of this run that need a reboot.
@@ -615,8 +669,8 @@ func rebootNotice(versions map[string]string) []ui.Pair {
 	return out
 }
 
-// setupSteps: what each recipe asks its users to run, one row per line,
-// the recipe named on its first.
+// setupSteps: each recipe's setup commands, one row per line, the recipe named on
+// the first.
 func setupSteps(rs []*catalog.Recipe) []ui.Pair {
 	var out []ui.Pair
 	for _, r := range rs {
@@ -634,9 +688,9 @@ func setupSteps(rs []*catalog.Recipe) []ui.Pair {
 	return out
 }
 
-// unfinished lets dpkg recover once confirmed, then offers the earlier plan.
-// exitOK means the current command may go on.
-func (a *app) unfinished() int {
+// unfinished recovers dpkg once confirmed, then resumes the earlier plan, unless
+// it is the current command. exitOK: the current command continues.
+func (a *app) unfinished(command string, args []string) int {
 	j, err := state.Unfinished(state.Dir)
 	if err != nil {
 		a.errs.Fail("journal: "+err.Error(), "unknown", "sudo dpkg --configure -a", "")
@@ -648,10 +702,10 @@ func (a *app) unfinished() int {
 	what := j.Command + " " + strings.Join(j.Recipes, " ")
 	a.out.Rule(ui.Yellow, "Unfinished")
 	a.out.KV("Operation", "dovy "+what+", started "+j.Started.Local().Format("2006-01-02 15:04"))
-	a.out.KV("Recovery", "sudo dpkg --configure -a, then apt-get -f install, then the plan again")
+	a.out.KV("Recovery", "sudo dpkg --configure -a, then apt-get -f install, then the plan")
 	a.out.Blank()
 	if !a.out.Confirm(a.in) {
-		fmt.Fprintln(a.out.Out, "Cancelled. Nothing changed.")
+		a.out.Cancelled()
 		return exitCancelled
 	}
 	stop, err := a.sudo()
@@ -672,15 +726,29 @@ func (a *app) unfinished() int {
 		a.errs.Fail(err.Error(), "dpkg recovered; journal left", "sudo rm "+state.JournalPath(state.Dir), "")
 		return exitFailed
 	}
-	a.out.Say(ui.Green, "Recovered:", "dpkg is consistent. Planning dovy "+what+" again.")
+	// Installed packages no longer need their downloads.
+	if inst, err := dpkgInstalled(); err == nil && !apt.KeepsDownloads() {
+		var done []apt.Action
+		for _, p := range j.Packages {
+			if i, ok := installedAs(inst, p.Name); ok && i.Version == p.Version {
+				done = append(done, apt.Action{Name: p.Name, Version: p.Version})
+			}
+		}
+		a.dropArchived(done)
+	}
+	a.out.Say(ui.Green, "Recovered:", "dpkg is consistent; planning again: dovy "+what)
 	a.out.Blank()
+	was := append(append([]string{}, j.Options...), j.Recipes...)
+	if j.Command == command && (command == "upgrade" || strings.Join(was, " ") == strings.Join(args, " ")) {
+		return exitOK
+	}
 	switch j.Command {
 	case "install":
-		return a.install(append(append([]string{}, j.Options...), j.Recipes...))
+		return a.planned(func() int { return a.install(was) })
 	case "remove":
-		return a.remove(j.Recipes)
+		return a.planned(func() int { return a.remove(j.Recipes) })
 	case "upgrade":
-		return a.upgrade()
+		return a.planned(a.upgrade)
 	}
 	return exitOK
 }
@@ -702,8 +770,12 @@ func (a *app) lock() (*os.File, int) {
 func (a *app) sudo() (stop func(), err error) {
 	cmd := exec.Command("sudo", "-v")
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	begun := time.Now()
 	if err := cmd.Run(); err != nil {
 		return nil, err
+	}
+	if time.Since(begun) > 150*time.Millisecond { // it asked: the answer ended a line
+		ui.Typed()
 	}
 	done := make(chan struct{})
 	go func() {

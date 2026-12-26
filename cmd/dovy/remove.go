@@ -24,6 +24,12 @@ type pkgInfo struct {
 	Size                                           int64  // bytes
 }
 
+// isInstalled reads dpkg's status: what is asked for ("i", or "h" on hold), then
+// the state, "i" once installed.
+func isInstalled(status string) bool {
+	return len(status) > 1 && status[1] == 'i'
+}
+
 // dpkgInstalled lists installed packages with dovy's field.
 func dpkgInstalled() (map[string]pkgInfo, error) {
 	out, err := exec.Command("dpkg-query", "-W", "-f", "${binary:Package}\t${Version}\t${Installed-Size}\t${X-Dovy-Recipe}\t${X-Dovy-Capability}\t${X-Dovy-Content}\t${X-Dovy-Replaced}\t${X-Dovy-Setup}\t${db:Status-Abbrev}\n").Output()
@@ -33,7 +39,7 @@ func dpkgInstalled() (map[string]pkgInfo, error) {
 	m := map[string]pkgInfo{}
 	for _, l := range strings.Split(string(out), "\n") {
 		f := strings.Split(l, "\t")
-		if len(f) != 9 || !strings.HasPrefix(f[8], "ii") {
+		if len(f) != 9 || !isInstalled(f[8]) {
 			continue
 		}
 		kib, _ := strconv.ParseInt(f[2], 10, 64)
@@ -103,10 +109,20 @@ func leavesConfig(pkg string) bool {
 	return false
 }
 
-// configOnly reports whether pkg is removed with its config left ("rc").
-func configOnly(pkg string) bool {
-	out, _ := exec.Command("dpkg-query", "-W", "-f", "${db:Status-Abbrev}", pkg).Output()
-	return strings.HasPrefix(string(out), "rc")
+// configOnly are the packages with only their config left ("rc"), named with and
+// without the native architecture.
+func configOnly() map[string]bool {
+	out, _ := exec.Command("dpkg-query", "-W", "-f", "${db:Status-Abbrev}\t${binary:Package}\t${Package}\t${Architecture}\n").Output()
+	m := map[string]bool{}
+	for _, l := range strings.Split(string(out), "\n") {
+		if f := strings.Split(l, "\t"); len(f) == 4 && strings.HasPrefix(f[0], "rc") {
+			m[f[1]] = true
+			if f[3] == deb.Arch || f[3] == "all" {
+				m[f[2]] = true
+			}
+		}
+	}
+	return m
 }
 
 // unused skips what was already unused before: never a system-wide autoremove.
@@ -127,10 +143,10 @@ func unused(before, after []string, pkgs map[string]bool) []string {
 
 func (a *app) remove(names []string) int {
 	if contains(names, "dovy") {
-		a.errs.Refuse("dovy", "dovy does not remove itself", "remove it with apt: sudo apt remove dovy")
+		a.errs.Refuse("dovy", "dovy does not remove itself", "use apt: sudo apt remove dovy")
 		return exitRefused
 	}
-	if code := a.unfinished(); code != exitOK {
+	if code := a.unfinished("remove", names); code != exitOK {
 		return code
 	}
 	rs, code := a.load()
@@ -148,22 +164,45 @@ func (a *app) remove(names []string) int {
 	byRecipe := recipePackages(inst)
 	release, err := deb.Release("/etc/os-release")
 	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "dovy runs on Debian stable", "")
+		a.errs.Fail(err.Error(), "unchanged", "Debian stable is required", "")
 		return exitFailed
 	}
+	tmp, err := workdir()
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+		return exitFailed
+	}
+	defer os.RemoveAll(tmp)
 	t := &txn{verb: "remove", names: names, release: release, versions: map[string]string{}, caps: map[string]bool{},
-		removing: map[string]string{}, down: map[string]bool{}, inst: inst}
+		removing: map[string]string{}, down: map[string]bool{}, inst: inst, tmp: tmp, recipes: rs}
+	comesBack := false // Debian's packages the recipes replaced or moved to backports
 	for _, n := range names {
 		p, ok := byRecipe[n]
 		if !ok {
 			a.errs.Fail(n+" is not installed", "unchanged", "dovy list", "")
 			return exitFailed
 		}
+		comesBack = comesBack || inst[p].Replaced != "" || rs[n] != nil && rs[n].Backports
+	}
+	if comesBack { // else a removal needs no network
+		lists, err := a.refresh(tmp)
+		if err == nil {
+			defer lists.stop()
+			err = a.withConfig(t, lists, newSimConfig())
+		}
+		if err != nil {
+			a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+			return exitFailed
+		}
+		a.at("reading packages")
+	}
+	for _, n := range names {
+		p := byRecipe[n]
 		if r := rs[n]; r != nil && r.Repo != nil && !r.Repo.Pinned() {
 			// NVIDIA: nothing comes back; nouveau takes over (ADR 0017).
 			t.removing[p] = "purged"
 			t.request = append(t.request, p+"-")
-			t.notices = append(t.notices, ui.Pair{Item: "graphics", Reason: "without NVIDIA's driver the machine uses nouveau after a reboot; Debian's driver, if wanted: sudo apt install nvidia-driver"})
+			t.notices = append(t.notices, ui.Pair{Item: "graphics", Reason: "nouveau after a reboot; for Debian's driver: sudo apt install nvidia-driver"})
 			t.system = append(t.system, ui.Pair{Item: "graphics driver", Reason: "nouveau after a reboot; Debian's driver is not restored"})
 			continue
 		}
@@ -181,8 +220,8 @@ func (a *app) remove(names []string) int {
 		}
 	}
 	// A recipe still needed by another installed recipe stays.
-	for r, p := range byRecipe {
-		if _, gone := t.removing[p]; gone || rs[r] == nil {
+	for _, r := range sortedKeys(byRecipe) {
+		if _, gone := t.removing[byRecipe[r]]; gone || rs[r] == nil {
 			continue
 		}
 		for _, d := range rs[r].Depends {
@@ -213,10 +252,10 @@ func (a *app) remove(names []string) int {
 		}
 		key, err := os.ReadFile(capability.Keyring(q.Name))
 		if err != nil {
-			a.errs.Fail(err.Error(), "unchanged", "dovy install "+n+" again, which rebuilds its repository", "")
+			a.errs.Fail(err.Error(), "unchanged", "to rebuild its repository: dovy install "+n, "")
 			return exitFailed
 		}
-		refusal, err := t.repository(q, pkgs, key, "", nil)
+		refusal, err := t.repository(q, pkgs, func() ([]byte, error) { return key, nil }, "", nil)
 		if err == nil && refusal[0] != "" {
 			err = fmt.Errorf("%s: %s", refusal[0], refusal[1])
 		}
@@ -226,18 +265,9 @@ func (a *app) remove(names []string) int {
 		}
 	}
 
-	tmp, err := os.MkdirTemp("", "dovy-")
-	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
-		return exitFailed
-	}
-	defer os.RemoveAll(tmp)
-	track(tmp)
-	t.tmp = tmp
-
 	// Backports packages that stay return to stable; those left unused go with
 	// the recipe.
-	out, err := apt.Simulate(apt.Unused, t.args(nil)...)
+	out, err := apt.Simulate(append(append([]string{}, apt.Unused...), t.opts...), t.args(nil)...)
 	if err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "check that apt works: sudo apt-get check", "")
 		return exitFailed
@@ -258,6 +288,10 @@ func (a *app) remove(names []string) int {
 		}
 	}
 
+	if len(t.later) > 0 {
+		t.restoreI386(leaving)
+	}
+
 	t.leaving = leaving
 	t.keepFor = func(gone map[string]bool) []ui.Pair { return a.kept(names, rs, inst, gone) }
 	var notes []string
@@ -267,16 +301,14 @@ func (a *app) remove(names []string) int {
 		}
 	}
 	if len(notes) > 0 {
-		t.notices = append(t.notices, ui.Pair{Item: "setup", Reason: "what was done for " + strings.Join(notes, ", ") + " is not undone; it does nothing now"})
+		t.notices = append(t.notices, ui.Pair{Item: "setup", Reason: "steps for " + strings.Join(notes, ", ") + " are not undone; no effect now"})
 	}
 	code = a.run(t)
-	if code == exitOK {
-		if cache, err := build.CacheDir(); err == nil {
-			for _, n := range names {
-				if r := rs[n]; r != nil {
-					for _, s := range r.Sources {
-						os.Remove(filepath.Join(cache, "sources", s.SHA256))
-					}
+	if cache, err := build.CacheDir(); err == nil && code == exitOK { // also when downloads are kept
+		for _, n := range names {
+			if r := rs[n]; r != nil {
+				for _, s := range r.Sources {
+					os.Remove(filepath.Join(cache, "sources", s.SHA256))
 				}
 			}
 		}
@@ -297,7 +329,7 @@ func (t *txn) restore(p string, i pkgInfo) {
 		t.restored = map[string]string{}
 	}
 	if mark, ok := back[p]; ok {
-		if v := apt.Stable(nil, []string{p})[p]; v != "" {
+		if v := apt.Stable(t.opts, []string{p})[p]; v != "" {
 			t.down[p] = true
 			t.restored[p] = mark
 			t.request = append(t.request, p+"="+v)
@@ -309,8 +341,35 @@ func (t *txn) restore(p string, i pkgInfo) {
 		t.request = append(t.request, p+"-")
 	}
 	for _, n := range sortedKeys(back) {
+		if strings.HasSuffix(n, ":i386") { // once it is known which i386 packages stay
+			t.later = append(t.later, n+" "+back[n])
+			continue
+		}
 		t.restored[n] = back[n]
 		t.request = append(t.request, n)
+	}
+}
+
+// restoreI386 brings back the i386 packages that i386 packages staying use, or
+// that the user installed.
+func (t *txn) restoreI386(leaving map[string]bool) {
+	out, _ := exec.Command("dpkg-query", "-W", "-f", "${binary:Package}\t${Depends}, ${Recommends}\n").Output()
+	stays, used := false, map[string]bool{}
+	for _, l := range strings.Split(string(out), "\n") {
+		p, deps, _ := strings.Cut(l, "\t")
+		if _, here := t.inst[p]; !here || !strings.HasSuffix(p, ":i386") || leaving[p] || t.removing[p] != "" {
+			continue
+		}
+		stays = true
+		for _, d := range relNames(deps) {
+			used[d+":i386"] = true
+		}
+	}
+	for _, e := range t.later {
+		if n, mark, _ := strings.Cut(e, " "); stays && (used[n] || mark == "manual") {
+			t.restored[n] = mark
+			t.request = append(t.request, n)
+		}
 	}
 }
 
@@ -335,14 +394,14 @@ func (a *app) kept(names []string, rs map[string]*catalog.Recipe, inst map[strin
 		for _, m := range r.Members { // a bundle's members are recipes of their own
 			if o := rs[m]; o != nil && !contains(names, m) {
 				if _, ok := inst[o.Package()]; ok {
-					kept = append(kept, ui.Pair{Item: m, Reason: "member of " + n + "; remove it on its own"})
+					kept = append(kept, ui.Pair{Item: m, Reason: "member of " + n + "; to remove: dovy remove " + m})
 				}
 			}
 		}
 		for _, d := range r.Depends { // came with it, a recipe of its own
 			if o := rs[d]; o != nil && !contains(names, d) {
 				if _, ok := inst[o.Package()]; ok {
-					kept = append(kept, ui.Pair{Item: d, Reason: "a recipe of its own; remove it on its own"})
+					kept = append(kept, ui.Pair{Item: d, Reason: "separate recipe; to remove: dovy remove " + d})
 				}
 			}
 		}
@@ -368,7 +427,7 @@ func (a *app) kept(names []string, rs map[string]*catalog.Recipe, inst map[strin
 	sort.Strings(going)
 	for _, p := range going {
 		if i, _ := installedAs(inst, p); i.Recipe == "" && i.Capability == "" && changedConfig(p) {
-			kept = append(kept, ui.Pair{Item: p, Reason: "removed; the config you changed stays"})
+			kept = append(kept, ui.Pair{Item: p, Reason: "removed; changed config kept"})
 		}
 	}
 	return kept

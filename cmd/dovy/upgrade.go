@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"sort"
 	"strings"
 
 	"github.com/getdovy/dovy/internal/apt"
@@ -17,11 +16,30 @@ import (
 // upgrade is one plan for the catalog, dovy's packages and Debian's
 // dist-upgrade, removals shown.
 func (a *app) upgrade() int {
-	if code := a.unfinished(); code != exitOK {
+	if code := a.unfinished("upgrade", nil); code != exitOK {
 		return code
 	}
-	if code := a.update(); code != exitOK {
-		return code
+	cache, err := build.CacheDir()
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
+		return exitFailed
+	}
+	tmp, err := workdir()
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+		return exitFailed
+	}
+	defer os.RemoveAll(tmp)
+	lists, err := a.refresh(tmp) // while the catalog is updated and read
+	if err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+		return exitFailed
+	}
+	defer lists.stop()
+	if a.round == 1 { // a plan made again is made from the same catalog
+		if code := a.update(); code != exitOK {
+			return code
+		}
 	}
 	rs, code := a.load()
 	if code != exitOK {
@@ -34,7 +52,7 @@ func (a *app) upgrade() int {
 		err = cerr
 	}
 	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "dovy runs on Debian stable", "")
+		a.errs.Fail(err.Error(), "unchanged", "Debian stable is required", "")
 		return exitFailed
 	}
 	inst, err := dpkgInstalled()
@@ -44,25 +62,21 @@ func (a *app) upgrade() int {
 	}
 	byRecipe := recipePackages(inst)
 	t := &txn{verb: "upgrade", release: release, versions: map[string]string{}, caps: map[string]bool{},
-		removing: map[string]string{}, down: map[string]bool{}, inst: inst}
-	tmp, err := os.MkdirTemp("", "dovy-")
-	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
-		return exitFailed
-	}
-	defer os.RemoveAll(tmp)
-	track(tmp)
-	t.tmp = tmp
-	cache, err := build.CacheDir()
-	if err != nil {
-		a.errs.Fail(err.Error(), "unchanged", "set HOME or XDG_CACHE_HOME", "")
-		return exitFailed
-	}
+		removing: map[string]string{}, down: map[string]bool{}, inst: inst, tmp: tmp, src: newSources(cache, tmp), recipes: rs}
 
 	// What cannot be upgraded is reported with what to do.
+	notice := func(name, why string) { t.notices = append(t.notices, ui.Pair{Item: name, Reason: why}) }
 	needs := map[string][]string{}
 	using := map[string]bool{}
-	var vendor []*catalog.Recipe // repacked: their repositories are read together
+	held := heldPkgs()
+	onHold := func(name string) bool {
+		p := byRecipe[name]
+		if p != "" && held[p] {
+			notice(name, "on hold, kept; to upgrade: sudo apt-mark unhold "+p)
+			return true
+		}
+		return false
+	}
 	add := func(r *catalog.Recipe) {
 		x := capability.Expand(r, rs, codename)
 		t.replace(x, byRecipe, inst)
@@ -74,106 +88,158 @@ func (a *app) upgrade() int {
 		}
 	}
 	// dovy first, alone: the new dovy plans the rest after a restart.
-	if r := rs["dovy"]; r != nil && byRecipe["dovy"] != "" && supports(r, release) &&
+	if r := rs["dovy"]; r != nil && byRecipe["dovy"] != "" && !held[byRecipe["dovy"]] && supports(r, release) &&
 		apt.Compare(deb.Version(r, release), inst[byRecipe["dovy"]].Version) > 0 {
 		if os.Getenv(Restarted) != "" { // upgraded and restarted, yet still old: never loop
 			a.errs.Fail("dovy is still "+inst[byRecipe["dovy"]].Version+" after upgrading itself to "+deb.Version(r, release),
 				"unchanged", "install the newest dovy from https://github.com/getdovy/dovy/releases", "")
 			return exitFailed
 		}
+		t.src.look(r)
 		add(r)
-		t.notices = append(t.notices, ui.Pair{Item: "dovy", Reason: "upgraded first, alone; it then plans the rest of this upgrade"})
+		notice("dovy", "upgraded first; the rest follows")
+		if err := a.withConfig(t, lists, newSimConfig()); err != nil {
+			a.errs.Fail(err.Error(), "unchanged", "check /tmp", "")
+			return exitFailed
+		}
 		if code := a.run(t); code != exitOK {
 			return code
 		}
 		return exitRestart
 	}
+	// Newer versions and new members are added once their servers have answered;
+	// repacked ones once their repositories offer something newer (ADR 0014).
+	var coming, repacked []*catalog.Recipe
+	by := map[string][]string{} // a new recipe -> those it comes with
+	begin := func(r *catalog.Recipe) {
+		if r.Repo != nil && r.Repo.Repack {
+			repacked = append(repacked, r)
+			return
+		}
+		coming = append(coming, r)
+		t.src.look(r)
+	}
+	uses := func(r *catalog.Recipe) {
+		using[r.Name] = true
+		for _, c := range r.Needs() {
+			needs[c] = append(needs[c], r.Name)
+		}
+	}
 	for _, name := range sortedKeys(byRecipe) {
 		r := rs[name]
 		switch {
 		case r == nil:
-			t.notices = append(t.notices, ui.Pair{Item: name, Reason: "dropped from the catalog: dovy remove " + name})
+			notice(name, "dropped from the catalog: dovy remove "+name)
 			continue
 		case !supports(r, release):
-			t.notices = append(t.notices, ui.Pair{Item: name, Reason: fmt.Sprintf("not built for Debian %d; kept as is until the recipe supports it, or: dovy remove %s", release, name)})
+			notice(name, fmt.Sprintf("not built for Debian %d, kept; to remove: dovy remove %s", release, name))
 			continue
 		}
 		if gone(r) { // its folder is gone or empty: what is installed stays
 			continue
 		}
 		if why := unavailable(r, rs); why != "" {
-			t.notices = append(t.notices, ui.Pair{Item: name, Reason: why + ": dovy remove " + name + " (and recipes that depend on it)"})
+			notice(name, why+": dovy remove "+name+" (and recipes that depend on it)")
 			continue
 		}
 		if r.Successor != "" {
-			t.notices = append(t.notices, ui.Pair{Item: name, Reason: "succeeded by " + r.Successor + ": dovy install " + r.Successor + ", then: dovy remove " + name})
+			notice(name, "succeeded by "+r.Successor+": dovy install "+r.Successor+", then: dovy remove "+name)
 		}
-		using[name] = true
-		for _, c := range r.Needs() {
-			needs[c] = append(needs[c], name)
-		}
-		if r.Repo != nil && r.Repo.Repack { // newer vendor version, checked below (ADR 0014)
-			vendor = append(vendor, r)
+		uses(r)
+		if r.Repo != nil && r.Repo.Repack {
+			begin(r)
 			continue
 		}
 		if name == "dovy" && apt.Compare(inst[byRecipe[name]].Version, deb.Version(r, release)) > 0 {
 			continue // a dovy newer than its recipe (installed from the release page) stays
 		}
 		if inst[byRecipe[name]].Version != deb.Version(r, release) {
-			add(r)
+			if onHold(name) {
+				continue
+			}
+			begin(r)
 		}
 		// New members and dependencies come with it, recursively; pairs stand.
-		next := append(append([]string{}, r.Members...), r.Depends...)
-		for len(next) > 0 {
-			m := next[0]
-			next = next[1:]
-			o := rs[m]
-			if o == nil || byRecipe[m] != "" || contains(t.names, m) {
-				continue
-			}
-			paired := false
-			for _, c := range o.Conflicts {
-				paired = paired || byRecipe[c] != ""
-			}
-			if !paired && supports(o, release) && unavailable(o, rs) == "" {
-				add(o)
-				for _, c := range o.Needs() {
-					needs[c] = append(needs[c], m)
+		var visit func(parent string, names []string)
+		visit = func(parent string, names []string) {
+			for _, m := range names {
+				o := rs[m]
+				if o == nil || byRecipe[m] != "" {
+					continue
 				}
-				next = append(next, o.Depends...)
-			} else if contains(r.Depends, m) {
-				t.notices = append(t.notices, ui.Pair{Item: name, Reason: "now needs " + m + ", which cannot be installed here: dovy show " + m})
+				known := by[m] != nil
+				paired := false
+				for _, c := range o.Conflicts {
+					paired = paired || byRecipe[c] != ""
+				}
+				if !paired && supports(o, release) && unavailable(o, rs) == "" {
+					by[m] = append(by[m], parent)
+					if !known {
+						begin(o)
+						visit(m, o.Depends)
+					}
+				} else if contains(r.Depends, m) {
+					notice(name, "needs "+m+", not available here: dovy show "+m)
+				}
 			}
+		}
+		visit(name, append(append([]string{}, r.Members...), r.Depends...))
+	}
+	keys := map[*catalog.Repository]keyOf{}
+	if qs, _ := repositories(rs, append(sortedKeys(using), sortedKeys(by)...)); len(qs) > 0 {
+		keys = liveKeys(qs)
+	}
+	var offers map[string]offer
+	if len(repacked) > 0 {
+		a.at("reading vendor repositories")
+		offers, _ = t.readOffers(repacked) // an error is in the offers it concerns
+	}
+	a.at("reading vendor packages")
+	left := map[string]string{} // recipe -> what its vendor answered
+	for _, r := range coming {
+		err := t.src.err(r)
+		if key := keys[r.Repo]; err == nil && key != nil && byRecipe[r.Name] == "" {
+			_, err = key()
+		}
+		if err != nil {
+			left[r.Name] = err.Error()
 		}
 	}
-	// Vendor repositories are read at once; only a newer package is
-	// downloaded and repacked.
-	if len(vendor) > 0 {
-		a.at("reading vendor repositories")
-		offers, err := t.offers(vendor)
-		for _, r := range vendor {
-			o, ok := offers[r.Name]
-			if !ok || o.Refusal[0] != "" {
-				t.notices = append(t.notices, ui.Pair{Item: r.Name, Reason: "vendor check failed, kept as is: " + or(o.Refusal[0], fmt.Sprint(err))})
-				continue
-			}
-			v := t.dovyVersion(r, o)
-			if apt.Compare(v, inst[byRecipe[r.Name]].Version) <= 0 {
-				continue
-			}
-			a.at("repacking " + r.Name)
-			d, err := t.repack(r, o, cache)
-			if err != nil {
-				t.notices = append(t.notices, ui.Pair{Item: r.Name, Reason: "vendor download failed, kept as is: " + err.Error()})
-				continue
-			}
-			add(r)
-			t.versions[r.Package()] = v
-			if t.prebuilt == nil {
-				t.prebuilt = map[string]string{}
-			}
-			t.prebuilt[r.Name] = d
+	for _, r := range repacked {
+		if o := offers[r.Name]; o.Refusal[0] != "" {
+			left[r.Name] = o.Refusal[0]
 		}
+	}
+	all := append(append([]*catalog.Recipe{}, coming...), repacked...)
+	leaveOut(left, all, by)
+	for _, r := range all {
+		why, out := left[r.Name]
+		switch {
+		case !out:
+		case byRecipe[r.Name] != "":
+			notice(r.Name, "vendor check failed, kept: "+why)
+		case why != "":
+			notice(r.Name, "vendor check failed, not installed: "+why)
+		}
+		if _, isNew := by[r.Name]; isNew && !out {
+			uses(r)
+		}
+	}
+	for _, r := range coming {
+		if _, out := left[r.Name]; !out {
+			add(r)
+		}
+	}
+	for _, r := range repacked {
+		if _, out := left[r.Name]; out {
+			continue
+		}
+		o := offers[r.Name]
+		if p := byRecipe[r.Name]; p != "" && apt.Compare(t.dovyVersion(r, o), inst[p].Version) <= 0 || onHold(r.Name) {
+			continue
+		}
+		add(r)
+		t.accept(r, o)
 	}
 	for _, x := range t.build {
 		if build.Sourced(x) {
@@ -184,19 +250,17 @@ func (a *app) upgrade() int {
 	// Capability content and repository keys are checked again; a change
 	// rebuilds them.
 	sim := newSimConfig()
-	if err := t.capabilities(needs, codename, sim); err != nil {
+	if err := t.capabilities(needs, codename, lists.known(), sim); err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: dovy upgrade", "")
 		return exitFailed
 	}
-	users := map[*catalog.Repository][]string{}
-	for name := range using {
-		if r := rs[name]; r.Repo != nil && !r.Repo.Repack {
-			users[r.Repo] = append(users[r.Repo], name)
+	qs, users := repositories(rs, sortedKeys(using))
+	for _, q := range qs {
+		refusal, err := t.repository(q, repoPackages(q, rs, using), keys[q], strings.Join(users[q], ", "), sim)
+		if _, have := inst[capability.Package("repo-"+q.Name)]; have && err != nil {
+			notice(capability.Host(q.URI), "key not checked, installed one kept: "+err.Error())
+			continue
 		}
-	}
-	for q, who := range users {
-		sort.Strings(who)
-		refusal, err := t.repository(q, repoPackages(q, rs, using), nil, strings.Join(who, ", "), sim)
 		if err == nil && refusal[0] != "" {
 			err = fmt.Errorf("%s: %s", refusal[0], refusal[1])
 		}
@@ -205,11 +269,9 @@ func (a *app) upgrade() int {
 			return exitFailed
 		}
 	}
-	if !sim.empty() {
-		if err := t.withConfig(sim); err != nil {
-			a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: dovy upgrade", "")
-			return exitFailed
-		}
+	if err := a.withConfig(t, lists, sim); err != nil {
+		a.errs.Fail(err.Error(), "unchanged", "check /etc/apt and the network, then: dovy upgrade", "")
+		return exitFailed
 	}
 
 	// Debian's dist-upgrade goes into the same transaction.
@@ -217,16 +279,48 @@ func (a *app) upgrade() int {
 		return code
 	}
 	if len(t.build) == 0 && len(t.request) == 0 {
-		fmt.Fprintln(a.out.Out, "Everything is up to date.")
+		said := "Everything is up to date."
+		switch {
+		case len(left) > 0:
+			said = "Nothing else to upgrade."
+		case lists.err != nil:
+			said = "Nothing to upgrade; package lists not refreshed."
+		}
+		fmt.Fprintln(a.out.Out, said)
 		a.showNotices(t.notices)
 		return exitOK
 	}
 	return a.run(t)
 }
 
-// setupChanged: an upgrade shows a recipe's setup steps when they are not
-// the ones its installed package was built with (new to the user, or
-// changed); a package built before X-Dovy-Setup shows them once.
+// leaveOut adds to left the recipes that need one left out, and new recipes whose
+// parents are all left out (those without a reason).
+func leaveOut(left map[string]string, rs []*catalog.Recipe, by map[string][]string) {
+	for changed := true; changed; {
+		changed = false
+		for _, r := range rs {
+			if _, out := left[r.Name]; out {
+				continue
+			}
+			for _, d := range append(append([]string{}, r.Members...), r.Depends...) {
+				if why, out := left[d]; out && by[d] != nil && !changed {
+					left[r.Name], changed = "needs "+d+": "+why, true
+				}
+			}
+			alone := len(by[r.Name]) > 0
+			for _, parent := range by[r.Name] {
+				_, out := left[parent]
+				alone = alone && out
+			}
+			if _, out := left[r.Name]; alone && !out {
+				left[r.Name], changed = "", true
+			}
+		}
+	}
+}
+
+// setupChanged: setup steps are shown on upgrade when they differ from those the
+// installed package was built with, or it predates X-Dovy-Setup.
 func setupChanged(r *catalog.Recipe, installed pkgInfo) bool {
 	return r.SetupHash() != "" && installed.Setup != r.SetupHash()
 }

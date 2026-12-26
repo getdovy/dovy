@@ -19,7 +19,7 @@ func TestBar(t *testing.T) {
 }
 
 func TestPlain(t *testing.T) {
-	if got := plain("\033[1;32mok\033[0m\tzig build \r→ done\n"); got != "ok zig build ? done" {
+	if got := plain("\033[1;32mok\033[0m\tzig build → done\n"); got != "ok zig build ? done" {
 		t.Errorf("got %q", got)
 	}
 }

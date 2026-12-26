@@ -27,38 +27,39 @@ when it needs root.
 .SH COMMANDS
 .TP
 .BR install " [" \-\-reinstall " [" \-\-restore\-config "]] \fIrecipe\fP ..."
-Plan, confirm and install the recipes, with the recipes they depend on.
-With
-.BR \-\-reinstall ,
-recipes already installed are installed again: dovy's own packages, from
-the local repository's copy, or built again when that copy is missing or
-damaged. Debian's and vendors' packages a recipe brings are not reinstalled.
-dpkg keeps config files you edited; with
+Plan, confirm and install the recipes and their dependencies.
+.B \-\-reinstall
+installs dovy's own packages again, from the local repository's copy, or
+downloaded or built again without one. Debian's and vendors' packages are not
+reinstalled.
 .B \-\-restore\-config
-as well, dovy's version comes back, edited files are kept as
+also restores config files: edited ones are kept as
 .IR file .dpkg\-old,
-and deleted ones are recreated. It is refused for a recipe not installed at
-the catalog's version.
+deleted ones are recreated. It needs the recipe installed at the catalog's
+version.
 .TP
 .BI remove " recipe" ...
-Plan, confirm and remove the recipes. Debian packages a recipe replaced come
-back. A recipe another installed recipe needs is refused.
+Plan, confirm and remove the recipes. Replaced Debian packages come back. A
+recipe needed by another is refused.
 .TP
 .B update
-Fetch the newest catalog release and verify its signature. Releases that are
-not signed by a trusted key, or that need a newer
+Fetch the newest catalog release and verify its signature. Releases without a
+trusted signature, or that need a newer
 .BR dovy ,
-are skipped with the reason. Nothing on the system changes.
+are skipped with the reason. The system is unchanged.
 .TP
 .B upgrade
-One plan for everything: the catalog, then
+Update the catalog, then make one plan for recipes with new versions and
+Debian's upgrade. A newer
 .B dovy
-itself if a newer version is out, alone, after which the new version plans
-the rest: recipes with new versions, and Debian's own upgrade.
+is installed first and plans the rest. A recipe whose vendor does not answer,
+or whose package is on hold
+.RB ( "apt\-mark hold" ),
+is kept and named at the end.
 .TP
 .BR list " [" \-\-all " | " \-\-updates " | " \-\-orphaned ]
-The recipes installed, with their status; or the whole catalog, only those
-with an update, or those no longer in the catalog.
+Installed recipes with their status, the whole catalog, recipes with an update,
+or those dropped from the catalog.
 .B \-\-installed
 is the plain list's former name, still accepted.
 .TP
@@ -73,13 +74,16 @@ prints the recipe file;
 the changes since the installed version.
 .TP
 .B check
-Report problems with the catalog, dovy's files and installed recipes.
-Changes nothing.
+Report problems with the catalog, dovy's files and installed recipes. The
+system is unchanged.
 .TP
 .B clean
-Delete dovy's cache: downloads, builds and the build sandbox. They are
-fetched or built again when needed. The local repository and the logs are
-not touched.
+Delete dovy's cache: downloads, builds and the build sandbox, recreated when
+needed. Then, once confirmed, the packages in
+.IR /var/cache/apt/archives ,
+with
+.BR "apt\-get clean" .
+The local repository and the logs stay.
 .SH OPTIONS
 .TP
 .B \-\-help
@@ -87,6 +91,11 @@ Print the commands. After a command, print its usage.
 .TP
 .B \-\-version
 Print dovy's version.
+.SH PLANS
+Plans use refreshed package lists. No package is downloaded or installed before
+the plan is confirmed. The order: plan, confirmation, password, downloads,
+builds, one apt transaction. A plan is made and confirmed again when packages
+change meanwhile.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -114,13 +123,17 @@ The catalog: a git clone of the newest trusted release
 .I ~/.cache/dovy
 Downloads, builds and the build sandbox
 .RB ( $XDG_CACHE_HOME/dovy ).
-After a run that succeeds, packages now in the local repository and
-downloads no recipe uses are deleted;
-.B dovy clean
-deletes the rest.
+A successful run deletes its downloads and builds, here and in
+.IR /var/cache/apt/archives ;
+the sandbox's base stays. A failed or cancelled run keeps them for the next. To
+keep downloads, set
+.B APT::Keep\-Downloaded\-Packages \(dqtrue\(dq;
+in
+.IR /etc/apt/apt.conf.d/ .
 .TP
 .I /var/lib/dovy/repo
-The local repository of packages dovy built.
+The local repository of packages dovy built. Once installed, those made from a
+vendor's download are listed without their file.
 .TP
 .I /var/lib/dovy
 dovy's records: the catalog release last used, the run in progress.
@@ -130,27 +143,25 @@ One log per run; the newest 100 are kept.
 .TP
 .I /etc/dovy/keys.d
 Extra trusted catalog keys for this machine, in git's allowed-signers
-format. Files must be owned by root and writable by no one else.
+format. Files must be owned by root and writable only by root.
 .TP
 .I /etc/apt/sources.list.d/dovy.sources
 apt's source for the local repository.
 .TP
 .I /usr/share/dovy/shell
-What recipes set up in the shell: one file per recipe in
+Recipes' shell setup: one file per recipe in
 .I bash/
 and
 .IR zsh/ ,
-installed and removed with it, loaded by
+loaded by
 .I init.bash
 or
-.IR init.zsh .
-A shell loads them with one line in
+.I init.zsh
+through one line in
 .I ~/.bashrc
 or
 .IR ~/.zshrc ,
-which dovy shows when it is missing (and
-.B dovy check
-too). Fish needs none: its parts are in
+shown when missing. Fish needs none: its files are in
 .IR /usr/share/fish/vendor_conf.d .
 .SH ENVIRONMENT
 .TP

@@ -2,6 +2,7 @@
 package repo
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -19,10 +20,18 @@ const Dir = "/var/lib/dovy/repo"
 
 type Root func(args ...string) error
 
+// Sudo runs a command as root. Its stderr is in the error; dpkg's is shown.
 func Sudo(args ...string) error {
+	var said bytes.Buffer
 	cmd := exec.Command("sudo", append([]string{"--"}, args...)...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, &said
+	if args[0] == "dpkg" {
+		cmd.Stderr = os.Stderr
+	}
 	if err := cmd.Run(); err != nil {
+		if s := strings.TrimSpace(said.String()); s != "" {
+			return fmt.Errorf("sudo %s", s)
+		}
 		return fmt.Errorf("sudo %s: %w", strings.Join(args, " "), err)
 	}
 	return nil
@@ -36,90 +45,144 @@ func Direct(args ...string) error {
 	return nil
 }
 
-func Publish(dir string, debs []string, root Root) error { return Update(dir, debs, nil, root) }
+// The index lists what dovy installed even without its .deb: apt then knows the
+// installed version as dovy's, which keeps a replacement of a Debian package in
+// place (ADR 0016).
 
-func Update(dir string, debs, remove []string, root Root) error {
+// entry is a package of the index: its stanza and its file's name.
+type entry struct{ stanza, file string }
+
+func (e entry) field(name string) string { return stanzaField(e.stanza, name) }
+
+// Publish adds debs to the index before they are installed, replacing earlier
+// versions.
+func Publish(dir string, debs []string, root Root) error {
+	index, old := entries(dir), []string{}
+	var add []string
+	for _, p := range debs {
+		st, err := stanza(p)
+		if err != nil {
+			return err
+		}
+		e := entry{st, filepath.Base(p)}
+		if prev, ok := index[e.field("Package")]; ok && prev.file != e.file {
+			old = append(old, prev.file)
+		}
+		index[e.field("Package")] = e
+		if filepath.Dir(p) != filepath.Clean(dir) { // else already here: a reinstall's copy
+			add = append(add, p)
+		}
+	}
+	return write(dir, index, add, old, root)
+}
+
+// Settle runs after a successful run. The index keeps the installed packages; a
+// file goes with its entry, or alone when again says it can be downloaded. changed
+// reports a removed entry, for apt to be told.
+func Settle(dir string, installed map[string]string, again func(recipe string) bool, root Root) (changed bool, err error) {
+	index, files := entries(dir), map[string]bool{}
+	for name, e := range index {
+		v, ok := installed[name]
+		if !ok {
+			delete(index, name)
+			changed = true
+			continue
+		}
+		// Another version: published by an interrupted run, possibly still needed.
+		files[e.file] = v != e.field("Version") || !again(e.field("X-Dovy-Recipe"))
+	}
+	var old []string
+	present, _ := filepath.Glob(filepath.Join(dir, "*.deb"))
+	for _, p := range present {
+		if f := filepath.Base(p); !files[f] {
+			old = append(old, f)
+		}
+	}
+	if !changed {
+		return false, remove(dir, old, root)
+	}
+	return true, write(dir, index, nil, old, root)
+}
+
+// write puts the index in place after the files it names and before old ones go.
+func write(dir string, index map[string]entry, add, old []string, root Root) error {
 	tmp, err := os.MkdirTemp("", "dovy-repo-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-
-	final := map[string]string{} // package -> path
-	var old []string
-	known := indexed(dir) // path -> stanza, for files unchanged since
-	present, _ := filepath.Glob(filepath.Join(dir, "*.deb"))
-	for _, p := range present {
-		name := stanzaField(known[p], "Package")
-		if name == "" {
-			if name, err = field(p, "Package"); err != nil {
-				return err
-			}
-		}
-		final[name] = p
+	var packages strings.Builder
+	for _, name := range sortedKeys(index) {
+		packages.WriteString(index[name].stanza + "\n")
 	}
-	for _, name := range remove {
-		if p, ok := final[name]; ok {
-			old = append(old, p)
-			delete(final, name)
-		}
-	}
-	for _, p := range debs {
-		name, err := field(p, "Package")
-		if err != nil {
+	for name, text := range map[string]string{"Packages": packages.String(), "Release": release(packages.String(), time.Now())} {
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(text), 0o644); err != nil {
 			return err
 		}
-		if prev, ok := final[name]; ok && filepath.Base(prev) != filepath.Base(p) {
-			old = append(old, prev)
-		}
-		final[name] = p
 	}
-
-	var packages strings.Builder
-	for _, name := range sortedKeys(final) {
-		s := known[final[name]]
-		if s == "" {
-			if s, err = stanza(final[name]); err != nil {
-				return err
-			}
-		}
-		packages.WriteString(s + "\n")
-	}
-	pkgs := filepath.Join(tmp, "Packages")
-	if err := os.WriteFile(pkgs, []byte(packages.String()), 0o644); err != nil {
-		return err
-	}
-	rel := filepath.Join(tmp, "Release")
-	if err := os.WriteFile(rel, []byte(release(packages.String(), time.Now())), 0o644); err != nil {
-		return err
-	}
-
 	if err := root("install", "-d", "-m", "755", dir); err != nil {
 		return err
 	}
-	for _, p := range debs {
-		if filepath.Dir(p) == filepath.Clean(dir) { // already here: a reinstall's copy
+	if len(add) > 0 {
+		if err := root(append([]string{"install", "-m", "644", "-t", dir, "--"}, add...)...); err != nil {
+			var cut []string // what a full disk left of them
+			for _, p := range add {
+				cut = append(cut, filepath.Base(p))
+			}
+			remove(dir, cut, root)
+			return err
+		}
+	}
+	const swap = `for f in Packages Release; do install -m 644 "$1/$f" "$2/.$f.new"; done
+for f in Packages Release; do mv -f "$2/.$f.new" "$2/$f"; done`
+	if err := root("sh", "-ec", swap, "sh", tmp, dir); err != nil {
+		return err
+	}
+	return remove(dir, old, root)
+}
+
+func remove(dir string, files []string, root Root) error {
+	if len(files) == 0 {
+		return nil
+	}
+	args := []string{"rm", "-f", "--"}
+	for _, f := range files {
+		args = append(args, filepath.Join(dir, f))
+	}
+	return root(args...)
+}
+
+// entries is the index by package. A .deb not listed, or with another size, is
+// read again; an unreadable one is left out.
+func entries(dir string) map[string]entry {
+	index, listed := map[string]entry{}, map[string]bool{}
+	b, _ := os.ReadFile(filepath.Join(dir, "Packages"))
+	for _, st := range strings.Split(string(b), "\n\n") {
+		e := entry{strings.TrimSpace(st) + "\n", strings.TrimPrefix(stanzaField(st, "Filename"), "./")}
+		name := e.field("Package")
+		if name == "" || e.file == "" || e.file != filepath.Base(e.file) {
 			continue
 		}
-		if err := root("install", "-m", "644", p, filepath.Join(dir, filepath.Base(p))); err != nil {
-			return err
+		if fi, err := os.Stat(filepath.Join(dir, e.file)); err == nil && fmt.Sprint(fi.Size()) != e.field("Size") {
+			continue
+		}
+		index[name], listed[e.file] = e, true
+	}
+	present, _ := filepath.Glob(filepath.Join(dir, "*.deb"))
+	for _, p := range present {
+		if listed[filepath.Base(p)] {
+			continue
+		}
+		st, err := stanza(p)
+		if err != nil {
+			continue
+		}
+		e := entry{st, filepath.Base(p)}
+		if _, ok := index[e.field("Package")]; !ok {
+			index[e.field("Package")] = e
 		}
 	}
-	for _, p := range []string{pkgs, rel} {
-		next := filepath.Join(dir, "."+filepath.Base(p)+".new")
-		if err := root("install", "-m", "644", p, next); err != nil {
-			return err
-		}
-		if err := root("mv", "-f", next, filepath.Join(dir, filepath.Base(p))); err != nil {
-			return err
-		}
-	}
-	for _, p := range old {
-		if err := root("rm", "-f", p); err != nil {
-			return err
-		}
-	}
-	return nil
+	return index
 }
 
 func stanza(deb string) (string, error) {
@@ -148,14 +211,6 @@ SHA256:
 `, now.UTC().Format(time.RFC1123), hex.EncodeToString(h[:]), len(packages))
 }
 
-func field(deb, name string) (string, error) {
-	b, err := exec.Command("dpkg-deb", "-f", deb, name).Output()
-	if err != nil {
-		return "", fmt.Errorf("dpkg-deb -f %s: %w", deb, err)
-	}
-	return strings.TrimSpace(string(b)), nil
-}
-
 func hashFile(p string) (string, int64, error) {
 	f, err := os.Open(p)
 	if err != nil {
@@ -167,39 +222,16 @@ func hashFile(p string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, err
 }
 
-// Find returns the .deb only when its size and SHA256 match the index, so a reinstall
-// can skip the build.
+// Find returns the .deb only when it is still here and its SHA256 matches the
+// index, so a reinstall can skip the build.
 func Find(dir, pkg, version string) (string, bool) {
-	for p, st := range indexed(dir) {
-		if stanzaField(st, "Package") != pkg || stanzaField(st, "Version") != version {
-			continue
-		}
-		sum, _, err := hashFile(p)
-		return p, err == nil && sum == stanzaField(st, "SHA256")
+	e, ok := entries(dir)[pkg]
+	if !ok || e.field("Version") != version {
+		return "", false
 	}
-	return "", false
-}
-
-// indexed keeps the stanza of each .deb whose size is unchanged, so it is not hashed
-// again; only root writes dir.
-func indexed(dir string) map[string]string {
-	b, err := os.ReadFile(filepath.Join(dir, "Packages"))
-	if err != nil {
-		return nil
-	}
-	m := map[string]string{}
-	for _, st := range strings.Split(string(b), "\n\n") {
-		st = strings.TrimSpace(st)
-		name := strings.TrimPrefix(stanzaField(st, "Filename"), "./")
-		if name == "" || name != filepath.Base(name) {
-			continue
-		}
-		p := filepath.Join(dir, name)
-		if fi, err := os.Stat(p); err == nil && fmt.Sprint(fi.Size()) == stanzaField(st, "Size") {
-			m[p] = st + "\n"
-		}
-	}
-	return m
+	p := filepath.Join(dir, e.file)
+	sum, _, err := hashFile(p)
+	return p, err == nil && sum == e.field("SHA256")
 }
 
 func stanzaField(st, name string) string {
@@ -211,7 +243,7 @@ func stanzaField(st, name string) string {
 	return ""
 }
 
-func sortedKeys(m map[string]string) []string {
+func sortedKeys(m map[string]entry) []string {
 	k := make([]string, 0, len(m))
 	for n := range m {
 		k = append(k, n)

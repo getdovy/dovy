@@ -1,14 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/getdovy/dovy/internal/apt"
 	"github.com/getdovy/dovy/internal/build"
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/deb"
@@ -42,7 +43,7 @@ func (a *app) check() int {
 		if j != nil {
 			what = "unfinished: dovy " + j.Command + " " + strings.Join(j.Recipes, " ")
 		}
-		bad(what, "run any dovy command: it offers to recover")
+		bad(what, "to recover: dovy upgrade")
 	} else {
 		ok("no unfinished operation")
 	}
@@ -70,9 +71,9 @@ func (a *app) check() int {
 			own = append(own, p)
 		}
 	}
-	byHand, edited := verify(own)
-	theirs, edited2 := verify(vendor)
-	edited = append(edited, edited2...)
+	byHand, edited, closed := verify(own)
+	theirs, edited2, closed2 := verify(vendor)
+	edited, closed = append(edited, edited2...), append(closed, closed2...)
 	sort.Strings(edited)
 	if len(byHand) > 0 {
 		bad("dovy's files changed by hand: "+brief(byHand), "dovy install --reinstall <recipe>")
@@ -80,18 +81,21 @@ func (a *app) check() int {
 		ok(fmt.Sprintf("files of %d dovy %s as installed", len(ours), plural(len(ours), "package")))
 	}
 	if len(theirs) > 0 {
-		a.out.Say(ui.Dim, "Note:", fmt.Sprintf("%d files changed by vendor packages' own scripts: %s", len(theirs), brief(theirs)))
+		a.out.Say(ui.Dim, "Note:", fmt.Sprintf("%d files changed by vendor scripts: %s", len(theirs), brief(theirs)))
+	}
+	if len(closed) > 0 {
+		a.out.Say(ui.Dim, "Note:", "not readable, not checked: "+brief(closed))
 	}
 	if len(edited) > 0 {
-		a.out.Say(ui.Dim, "Kept:", "edited config files: "+strings.Join(edited, ", ")+" (8.5); dovy's version back: dovy install --reinstall --restore-config <recipe>")
+		a.out.Say(ui.Dim, "Kept:", "edited config files: "+strings.Join(edited, ", ")+"; to restore: dovy install --reinstall --restore-config <recipe>")
 	}
 
 	if d := duplicates(); len(d) > 0 {
-		bad("apt sources configured more than once: "+strings.Join(d, "; "), "remove the duplicate entries outside /etc/apt/sources.list.d/dovy-*")
+		bad("apt sources configured more than once: "+strings.Join(d, "; "), "remove duplicates outside /etc/apt/sources.list.d/dovy-*")
 	} else {
 		ok("no duplicate apt sources")
 	}
-	// Not a problem: the shell runs, without what dovy's recipes set up in it.
+	// Not a problem: the shell runs, without the recipes' setup.
 	for _, sh := range shellNotes() {
 		a.out.Say(ui.Dim, "Note:", sh+" does not load dovy's shell setup; to load it:")
 		a.out.Raw(loaderLine(sh))
@@ -121,75 +125,19 @@ func (a *app) check() int {
 			ok("installed recipes pass their hardware checks")
 		}
 		if len(rel) > 0 {
-			bad(fmt.Sprintf("not built for Debian %d: %s", release, strings.Join(rel, ", ")), "wait for the recipe to support it, or dovy remove <recipe>")
+			bad(fmt.Sprintf("not built for Debian %d: %s", release, strings.Join(rel, ", ")), "wait for support, or: dovy remove <recipe>")
 		} else {
 			ok(fmt.Sprintf("installed recipes support Debian %d", release))
 		}
 	}
-	if fontsMS(inst) {
-		if dirs := unstripped(fontList()); len(dirs) > 0 {
-			folder := "~/Downloads/fonts-ms"
-			if r := rs["fonts-windows"]; r != nil && r.Local != nil {
-				folder = r.Local.Path
-			}
-			bad("Microsoft fonts whose Arabic is too small, outside dovy: "+brief(dirs),
-				"move them to "+folder+", then: dovy install fonts-windows (or dovy upgrade when it is installed)")
-		} else {
-			ok("Microsoft fonts: none with their small Arabic")
-		}
+	// Not a problem: downloaded by other programs or an earlier dovy.
+	if n, size := aptKeeps(); size >= 500<<20 && !apt.KeepsDownloads() {
+		a.out.Say(ui.Dim, "Note:", fmt.Sprintf("apt keeps %d packages (%s) in %s; to delete: dovy clean", n, ui.Bytes(size), aptArchives))
 	}
 	if problems > 0 {
 		return exitFailed
 	}
 	return exitOK
-}
-
-// smallArabic are the families whose Arabic fonts-windows strips; keep in sync
-// with its build.sh.
-var smallArabic = map[string]bool{"Arial": true, "Times New Roman": true, "Courier New": true, "Calibri": true,
-	"Microsoft Sans Serif": true, "Tahoma": true, "Segoe UI": true}
-
-// Microsoft fonts are dovy's to check only with fonts-ms or fonts-windows installed.
-func fontsMS(inst map[string]pkgInfo) bool {
-	for _, i := range inst {
-		if i.Recipe == "fonts-ms" || i.Recipe == "fonts-windows" {
-			return true
-		}
-	}
-	return false
-}
-
-// fontList lines are "file\tfamilies\tlanguages"; fonts that fonts-ms hides are
-// not listed.
-func fontList() string {
-	out, _ := exec.Command("fc-list", "-f", "%{file}\t%{family}\t%{lang}\n").Output()
-	return string(out)
-}
-
-// Collections (.ttc) are skipped: fonts-windows does not strip them either.
-func unstripped(list string) []string {
-	seen := map[string]bool{}
-	var dirs []string
-	for _, l := range strings.Split(list, "\n") {
-		f := strings.Split(l, "\t")
-		if len(f) != 3 || strings.HasSuffix(strings.ToLower(f[0]), ".ttc") {
-			continue
-		}
-		ours := false
-		for _, fam := range strings.Split(f[1], ",") {
-			ours = ours || smallArabic[fam]
-		}
-		hasAr := false
-		for _, lang := range strings.Split(f[2], "|") {
-			hasAr = hasAr || lang == "ar"
-		}
-		if d := filepath.Dir(f[0]); ours && hasAr && !seen[d] {
-			seen[d] = true
-			dirs = append(dirs, d)
-		}
-	}
-	sort.Strings(dirs)
-	return dirs
 }
 
 func brief(s []string) string {
@@ -199,12 +147,11 @@ func brief(s []string) string {
 	return fmt.Sprintf("%s, and %d more", strings.Join(s[:5], ", "), len(s)-5)
 }
 
-// verify runs dpkg --verify, which hashes every file, spread over the CPUs:
-// a kernel alone is hundreds of MB. Edited conffiles are returned apart:
-// they are kept by design.
-func verify(pkgs []string) (altered, edited []string) {
+// verify runs dpkg --verify, spread over the CPUs. Edited conffiles and files
+// this user may not read are returned apart.
+func verify(pkgs []string) (altered, edited, closed []string) {
 	if len(pkgs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	n := min(runtime.NumCPU(), len(pkgs))
 	groups := make([][]string, n)
@@ -221,20 +168,26 @@ func verify(pkgs []string) (altered, edited []string) {
 		}()
 	}
 	wg.Wait()
-	for _, out := range outs {
-		for _, l := range strings.Split(string(out), "\n") {
-			f := strings.Fields(l)
-			switch {
-			case len(f) == 3 && f[1] == "c":
-				edited = append(edited, f[2])
-			case len(f) == 2:
-				altered = append(altered, f[1])
-			}
+	return verified(string(bytes.Join(outs, []byte("\n"))))
+}
+
+// verified reads dpkg --verify's lines, such as "??5?????? c /etc/x.conf".
+func verified(out string) (altered, edited, closed []string) {
+	for _, l := range strings.Split(out, "\n") {
+		f := strings.Fields(l)
+		switch {
+		case len(f) == 3 && f[1] == "c": // or one that may be: --restore-config is for these
+			edited = append(edited, f[2])
+		case len(f) == 2 && f[0] == "?????????": // nothing could be checked
+			closed = append(closed, f[1])
+		case len(f) == 2:
+			altered = append(altered, f[1])
 		}
 	}
 	sort.Strings(altered)
 	sort.Strings(edited)
-	return altered, edited
+	sort.Strings(closed)
+	return altered, edited, closed
 }
 
 // duplicates lists apt's "configured multiple times" warnings.

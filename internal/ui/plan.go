@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"maps"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -22,57 +25,144 @@ type Count struct {
 	Unit string
 }
 
-// Plan: all tables share column widths; on narrow terminals each package takes two lines.
-func (u *UI) Plan(sections []Section) {
-	wn, wv, ws, wz := 7, 7, 6, 4
-	for _, s := range sections {
-		for _, r := range s.Rows {
-			wn, wv = max(wn, width(r.Name)), max(wv, width(r.Version))
-			ws, wz = max(ws, width(r.Source)), max(wz, width(r.Size))
+// cell is one of a table's, its text cut nowhere.
+type cell struct {
+	color, text string
+	right       bool
+}
+
+// row prints cells in columns w wide, two spaces apart. After a cell wider than
+// its column, the row goes on under it, aligned with the header.
+func (u *UI) row(w []int, cells ...cell) {
+	line, at := "", 0
+	flush := func() {
+		if line != "" {
+			u.line(line)
+		}
+		line, at = "", 0
+	}
+	start := len(indent)
+	for i, c := range cells {
+		text, from, n := c.text, start, width(c.text)
+		start += w[i] + 2
+		if n > w[i] && from+n > u.Width && u.Wrap { // too wide even for a line shared with nothing after it
+			flush()
+			from = len(sub)
+		}
+		if at > from-2 && at > 0 {
+			flush()
+		}
+		if c.right {
+			text = rpad(text, w[i])
+		} else {
+			text = pad(text, w[i])
+		}
+		line += strings.Repeat(" ", from-at) + u.Paint(c.color, text)
+		at = from + max(n, w[i])
+	}
+	flush()
+}
+
+// share divides room between the first three columns so that the fewest rows
+// overflow. The first of rows is the header.
+func share(rows [][3]int, room int) (w [3]int) {
+	var seen [3]map[int]bool // the widths each column has, none below its header's
+	head := rows[0]
+	for i := range seen {
+		seen[i] = map[int]bool{}
+		for _, r := range rows {
+			w[i] = max(w[i], r[i])
+			seen[i][max(r[i], head[i])] = true
 		}
 	}
-	narrow := 2+wn+2+wv+2+ws+2+wz > u.Width
+	if w[0]+w[1]+w[2] <= room {
+		return w
+	}
+	least := len(rows) + 1
+	w = head
+	for _, c := range slices.Sorted(maps.Keys(seen[2])) {
+		for _, a := range slices.Sorted(maps.Keys(seen[0])) {
+			left := room - a - c
+			if left < head[1] {
+				break
+			}
+			over, b := 0, head[1]
+			for _, r := range rows {
+				if r[0] > a || r[1] > left || r[2] > c {
+					over++
+				}
+				if r[1] <= left {
+					b = max(b, r[1])
+				}
+			}
+			if over < least {
+				least, w = over, [3]int{a, b, c}
+			}
+		}
+	}
+	return w
+}
+
+// Plan: all tables share column widths, so versions, sources and sizes line up
+// from one to the next at any width.
+func (u *UI) Plan(sections []Section) {
+	head := Row{Name: "Package", Version: "Version", Source: "Source", Size: "Size"}
+	sizes := [][3]int{{width(head.Name), width(head.Version), width(head.Source)}}
+	wz := width(head.Size)
+	for _, s := range sections {
+		for _, r := range s.Rows {
+			sizes = append(sizes, [3]int{width(r.Name), width(r.Version), width(r.Source)})
+			wz = max(wz, width(r.Size))
+		}
+	}
+	room := math.MaxInt
+	if u.Wrap {
+		room = u.Width - len(indent) - wz - 6
+	}
+	first := share(sizes, room)
+	w := append(first[:], wz)
 	for _, s := range sections {
 		u.Rule(s.Color, s.Title)
-		if !narrow {
-			u.line(indent + u.Paint(Dim, pad("Package", wn)+"  "+pad("Version", wv)+"  "+pad("Source", ws)+"  "+rpad("Size", wz)))
-		}
+		u.row(w, cell{Dim, head.Name, false}, cell{Dim, head.Version, false}, cell{Dim, head.Source, false}, cell{Dim, head.Size, true})
 		for _, r := range s.Rows {
-			if narrow {
-				u.line(indent + u.Paint(s.Color, r.Name))
-				u.line(sub + r.Version + "  " + u.Paint(Dim, r.Source) + "  " + r.Size)
-			} else {
-				u.line(indent + u.Paint(s.Color, pad(r.Name, wn)) + "  " + pad(r.Version, wv) + "  " + u.Paint(Dim, pad(r.Source, ws)) + "  " + rpad(r.Size, wz))
-			}
+			u.row(w, cell{s.Color, r.Name, false}, cell{"", r.Version, false}, cell{Dim, r.Source, false}, cell{"", r.Size, true})
 			if r.Note != "" {
-				u.line(sub + u.Paint(Dim, r.Note))
+				u.dim(r.Note)
 			}
 		}
 		u.Blank()
 	}
 }
 
+// Pairs: an item too long to leave its reason room has a line of its own.
 func (u *UI) Pairs(color, title string, rows []Pair) {
 	u.Rule(color, title)
+	most := math.MaxInt
+	if u.Wrap {
+		most = u.Width*6/10 - 4
+	}
 	w := 0
 	for _, r := range rows {
-		w = max(w, width(r.Item))
-	}
-	for _, r := range rows {
-		n := len(indent) + w + 2
-		for i, l := range u.fit(n, r.Reason) {
-			head := indent + pad(r.Item, w) + "  "
-			if i > 0 {
-				head = strings.Repeat(" ", n)
-			}
-			u.line(head + u.Paint(Dim, l))
+		if n := width(r.Item); n <= most {
+			w = max(w, n)
 		}
+	}
+	if u.Wrap && u.Width-len(indent)-w-2 < narrowest {
+		w = 0 // each reason under its item
+	}
+	n := len(indent) + w + 2
+	for _, r := range rows {
+		head := indent + pad(r.Item, w) + "  "
+		if width(r.Item) > w {
+			u.column(indent, len(indent), "", r.Item)
+			head = strings.Repeat(" ", n)
+		}
+		u.column(head, n, Dim, r.Reason)
 	}
 	u.Blank()
 }
 
-// Commands is Pairs for commands to copy: never wrapped, since a line break
-// inside a command breaks it when pasted; the terminal folds a long one.
+// Commands is Pairs for commands to copy: never wrapped.
 func (u *UI) Commands(color, title string, rows []Pair) {
 	u.Rule(color, title)
 	w := 0
@@ -98,31 +188,53 @@ func (u *UI) Summary(counts []Count, totals []Pair) {
 	}
 }
 
+// Grid is a list: name, version and status in columns, then free text, cut to the
+// terminal or, on a narrow one, under the row.
 func (u *UI) Grid(title string, header [4]string, rows [][4]string) {
 	u.Rule("", title)
-	var w [3]int
+	sizes := [][3]int{} // without the status, always short: it keeps its width
+	ws, last := 0, 0
 	for _, r := range append([][4]string{header}, rows...) {
-		for i := range w {
-			w[i] = max(w[i], width(r[i]))
+		sizes = append(sizes, [3]int{width(r[0]), width(r[1])})
+		ws, last = max(ws, width(r[2])), max(last, width(r[3]))
+	}
+	first := share(sizes, math.MaxInt)
+	room := u.Width - len(indent) - first[0] - first[1] - ws - 6
+	under := u.Wrap && room < min(last, 10)
+	if under {
+		first = share(sizes, u.Width-len(indent)-ws-4)
+		room = u.Width - len(sub)
+	}
+	w := []int{first[0], first[1], ws}
+	line := func(color, status string, r [4]string) {
+		text := r[3]
+		if u.Wrap && width(text) > room {
+			text = string([]rune(text)[:max(room-3, 0)]) + "..."
+		}
+		cells := []cell{{color, r[0], false}, {color, r[1], false}, {status, r[2], false}}
+		if !under {
+			cells = append(cells, cell{Dim, text, false})
+		}
+		u.row(append(w, 0), cells...)
+		if under && text != "" {
+			u.dim(text)
 		}
 	}
-	room := u.Width - len(indent) - w[0] - w[1] - w[2] - 6 // the last column: cut to the terminal
-	cut := func(s string) string {
-		if u.Wrap && room >= 10 && width(s) > room {
-			return string([]rune(s)[:room-3]) + "..."
+	head := func() {
+		h := header
+		if under {
+			h[3] = ""
 		}
-		return s
+		line(Dim, Dim, h)
 	}
-	head := indent + u.Paint(Dim, pad(header[0], w[0])+"  "+pad(header[1], w[1])+"  "+pad(header[2], w[2])+"  "+cut(header[3]))
-	u.line(head)
+	head()
 	defer func() { // taller than the terminal: the header again, under the last row
 		if u.Height > 0 && len(rows)+2 > u.Height {
-			u.line(head)
+			head()
 		}
 	}()
 	for _, r := range rows {
-		last := cut(r[3])
-		u.line(indent + pad(r[0], w[0]) + "  " + pad(r[1], w[1]) + "  " + u.Paint(statusColor(r[2]), pad(r[2], w[2])) + "  " + u.Paint(Dim, last))
+		line("", statusColor(r[2]), r)
 	}
 }
 

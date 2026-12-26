@@ -15,7 +15,7 @@ if (( CURRENT == 2 )); then
 		'search:search names and descriptions'
 		'show:details of a recipe'
 		'check:report problems'
-		'clean:delete downloads and builds in your cache'
+		'clean:delete the caches'
 	)
 	_describe command cmds
 	return

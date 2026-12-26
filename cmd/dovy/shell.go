@@ -11,8 +11,8 @@ import (
 	"github.com/getdovy/dovy/internal/ui"
 )
 
-// Bash and zsh load dovy's shell parts through one line in their startup
-// file, shown as a single command when it is missing; fish needs none.
+// Bash and zsh load dovy's shell parts through one line in their startup file;
+// fish needs none.
 
 var shellDir = deb.ShellDir // tests point it elsewhere
 
@@ -37,7 +37,7 @@ func partsFor(shell string) bool {
 	return len(m) > 0
 }
 
-// loaderLine is the one command that makes shell load dovy's parts.
+// loaderLine is the command that makes shell load dovy's parts.
 func loaderLine(shell string) string {
 	file := startupFile(shell)
 	if home, err := os.UserHomeDir(); err == nil && strings.HasPrefix(file, home+"/") {
@@ -46,9 +46,8 @@ func loaderLine(shell string) string {
 	return "echo '. " + deb.LoaderPath(shell) + "' >> " + file
 }
 
-// shellSteps: the loader line for the user's own shell when this run brings
-// parts for it, and for a shell this run installs when it has parts; each
-// only while its startup file does not load them yet.
+// shellSteps: the loader line for the current shell when this run brings parts
+// for it, and for a shell this run installs, unless already loaded.
 func shellSteps(rs []*catalog.Recipe, actions []apt.Action) []ui.Pair {
 	installed := map[string]bool{}
 	for _, x := range actions {
@@ -72,8 +71,7 @@ func shellSteps(rs []*catalog.Recipe, actions []apt.Action) []ui.Pair {
 	return out
 }
 
-// shellNotes, for dovy check: every installed shell with dovy parts that
-// does not load them.
+// shellNotes, for dovy check: installed shells that do not load their parts.
 func shellNotes() []string {
 	var out []string
 	for _, sh := range []string{"bash", "zsh"} {

@@ -2,9 +2,11 @@ package ui
 
 import (
 	"io"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -147,25 +149,39 @@ func cut(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-// plain: tool output may carry colors, tabs or wide characters that break the width.
-func plain(s string) string {
-	var b strings.Builder
-	esc := false
-	for _, r := range s {
-		switch {
-		case esc:
-			esc = !(r >= '@' && r <= '~' && r != '[')
-		case r == '\033':
-			esc = true
-		case r == '\t':
-			b.WriteByte(' ')
-		case r >= ' ' && r < 0x7f:
-			b.WriteRune(r)
-		case r >= 0x80:
-			b.WriteByte('?')
+// escapes are terminal control sequences: colors and cursor moves, those with a
+// text (titles, links), then the short ones.
+var escapes = regexp.MustCompile("\x1b(\\[[0-?]*[ -/]*[@-~]|[]PX^_][^\x07\x1b]*(\x07|\x1b\\\\)?|[ -/]*[0-~])?")
+
+// clean is a line of tool output as a screen would show it: carriage returns
+// applied, control characters removed.
+func clean(s string) string {
+	s = escapes.ReplaceAllString(s, "")
+	parts := strings.Split(s, "\r")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if s = parts[i]; strings.TrimSpace(s) != "" {
+			break
 		}
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimRight(strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t':
+			return ' '
+		case unicode.IsControl(r) || r == utf8.RuneError:
+			return -1
+		}
+		return r
+	}, s), " ")
+}
+
+// plain is clean in ASCII, for the live line: wide characters would break its width.
+func plain(s string) string {
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if r >= 0x7f {
+			return '?'
+		}
+		return r
+	}, clean(s)))
 }
 
 func Bar(done, total int64, width int) string {

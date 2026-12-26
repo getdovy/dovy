@@ -1,10 +1,15 @@
 package apt
 
 import (
+	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // Fixtures are real apt-get output from Debian 13.
@@ -127,5 +132,146 @@ func TestBytes(t *testing.T) {
 		if got := Bytes(in); got != want {
 			t.Errorf("%s: got %d", in, got)
 		}
+	}
+}
+
+// Lines apt prints around its work, which the plan or the live line already say.
+func TestChatter(t *testing.T) {
+	for l, want := range map[string]bool{
+		"17 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.": true,
+		"0 upgraded, 3 newly installed, 0 to remove and 1 not upgraded.":  true,
+		"Preconfiguring packages ...":                                     true,
+		"apt-listchanges: Reading changelogs...":                          true,
+		"apt-listchanges: News":                                           false,
+		"17 files upgraded":                                               false,
+		"update-initramfs: Generating /boot/initrd.img-6.12.107":          false,
+	} {
+		if Chatter(l) != want {
+			t.Errorf("%q: hidden %v, want %v", l, !want, want)
+		}
+	}
+}
+
+func TestErrors(t *testing.T) {
+	err := errors.New("exit status 100")
+	for out, want := range map[string]string{
+		"Reading...\nE: Unable to locate package x\nE: other\n":                                                                                      "Unable to locate package x (and 1 more)",
+		"W: Failed to fetch https://a/InRelease  refused\nW: Failed to fetch https://a/InRelease  refused\nW: old ones used":                         "Failed to fetch https://a/InRelease  refused (and 1 more)",
+		"W: Failed to fetch https://a/InRelease  refused\nE: Some index files failed to download. They have been ignored, or old ones used instead.": "Failed to fetch https://a/InRelease  refused",
+		"": "exit status 100",
+	} {
+		if got := Errors(out, err); got != want {
+			t.Errorf("%q: got %q", out, got)
+		}
+	}
+	got := unmet("Some packages could not be installed.\nThe following packages have unmet dependencies:\n bad : Depends: nosuchlib (>= 2) but it is not installable\n       Recommends: y\nE: x\n z : no\n")
+	if strings.Join(got, "|") != "bad: Depends: nosuchlib (>= 2) but it is not installable|Recommends: y" {
+		t.Errorf("unmet: %q", got)
+	}
+}
+
+func TestHolder(t *testing.T) {
+	for l, want := range map[string]string{
+		"E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1375 (packagekitd)":                                 "packagekitd (process 1375)",
+		"Waiting for cache lock: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 1160 (unattended-upgr)...": "unattended-upgr (process 1160)",
+		"E: Could not get lock /var/cache/apt/archives/lock. It is held by process 9":                                             "process 9",
+		"E: Could not get lock /var/lib/apt/lists/lock - open (11: Resource temporarily unavailable)":                             "another program",
+		"E: Could not open lock file /var/lib/apt/lists/lock - open (13: Permission denied)":                                      "",
+		"E: Unable to lock directory /var/lib/apt/lists/":                                                                         "",
+	} {
+		if got, ok := Holder(l); got != want || ok != (want != "") {
+			t.Errorf("%s: got %q %v", l, got, ok)
+		}
+	}
+}
+
+// fakeSudo stands in for sudo and apt-get: script sees apt-get's arguments.
+func fakeSudo(t *testing.T, script string) {
+	t.Helper()
+	dir := t.TempDir()
+	// sudo -- env X=Y sh -c '...' apt-get ARGS
+	if err := os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\nshift 7\ncd "+dir+"\n"+script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
+// apt-get gives up at once on the lists' lock (PackageKit refreshing): dovy
+// waits for it, and what apt says of it is one line.
+func TestRunWaitsForLock(t *testing.T) {
+	defer func(d time.Duration) { Poll = d }(Poll)
+	Poll = time.Millisecond
+	fakeSudo(t, `echo x >>calls
+if [ "$(wc -l <calls)" -lt 3 ]; then
+	echo "Reading package lists..."
+	echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1375 (packagekitd)"
+	echo "N: Be aware that removing the lock file is not a solution and may break your system."
+	echo "E: Unable to lock directory /var/lib/apt/lists/"
+	exit 100
+fi
+echo "done $*"
+`)
+	var log strings.Builder
+	var got []string
+	if err := Run(&log, func(l string) { got = append(got, l) }, "update", "-q"); err != nil {
+		t.Fatal(err)
+	}
+	lock := "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 1375 (packagekitd)"
+	if want := []string{"Reading package lists...", lock, "Reading package lists...", lock, "done update -q"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q", got)
+	}
+	if !strings.Contains(log.String(), "E: Unable to lock directory") {
+		t.Error("the log must have every line")
+	}
+}
+
+// The reason apt gives is the error, said once and in one line.
+func TestRunFails(t *testing.T) {
+	for script, want := range map[string]Failure{
+		"echo 'E: The repository does not have a Release file.'": {Reason: "apt-get install: The repository does not have a Release file."},
+		"echo 'E: Failed to fetch http://m/a_1.deb  404  Not Found [IP: ::1 80]'; echo 'E: Failed to fetch http://m/b_1.deb  Connection refused'; echo 'E: Some files failed to download'": {
+			Reason: "apt-get install: Failed to fetch http://m/a_1.deb  404  Not Found [IP: ::1 80] (and 1 more)", Gone: true},
+		"echo 'E: Failed to fetch http://m/b_1.deb  Connection refused'": {Reason: "apt-get install: Failed to fetch http://m/b_1.deb  Connection refused"},
+		"true": {Reason: "apt-get install: exit status 100"},
+	} {
+		fakeSudo(t, "echo 'dpkg: error processing package a'; "+script+"; exit 100\n")
+		var got []string
+		err := Run(io.Discard, func(l string) { got = append(got, l) }, "install", "a")
+		if err != want || len(got) != 1 {
+			t.Errorf("%s:\n got %#v, printed %q", script, err, got)
+		}
+	}
+	fakeSudo(t, "echo 'E: said, yet done'\n")
+	var got []string
+	if err := Run(io.Discard, func(l string) { got = append(got, l) }, "install", "a"); err != nil || len(got) != 1 {
+		t.Errorf("%v %q", err, got)
+	}
+}
+
+func TestWarning(t *testing.T) {
+	for l, want := range map[string]string{
+		"W: Failed to fetch https://a/InRelease  refused":      "Failed to fetch https://a/InRelease  refused",
+		"W: Some index files failed to download. They have...": "",
+		"Reading package lists...":                             "",
+	} {
+		if w, ok := Warning(l); ok != (want != "") || ok && w != want {
+			t.Errorf("%s: %q %v", l, w, ok)
+		}
+	}
+}
+
+// Ctrl-C while waiting ends the wait.
+func TestRunInterrupted(t *testing.T) {
+	defer interrupted.Store(false)
+	defer func(d time.Duration) { Poll = d }(Poll)
+	Poll = 50 * time.Millisecond
+	fakeSudo(t, "echo 'E: Could not get lock /x/lock. It is held by process 1 (y)'; exit 100\n")
+	time.AfterFunc(100*time.Millisecond, func() { syscall.Kill(os.Getpid(), syscall.SIGINT) })
+	var said string
+	if err := Run(io.Discard, func(l string) { said += l }, "update"); err == nil || !Interrupted() {
+		t.Errorf("err %v, interrupted %v", err, Interrupted())
+	}
+	if strings.Contains(said, "finishing") {
+		t.Errorf("a download has nothing to finish: %q", said)
 	}
 }

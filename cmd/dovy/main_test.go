@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/ui"
 )
 
@@ -19,6 +21,37 @@ func testApp(t *testing.T, inst map[string]string) (*app, *bytes.Buffer) {
 		dir:       filepath.Join(t.TempDir(), "catalog"),
 		installed: func() (map[string]string, error) { return inst, nil },
 	}, &b
+}
+
+// A plan that changed is made again; a command inside another has rounds of
+// its own.
+func TestPlanned(t *testing.T) {
+	a := &app{}
+	var got []string
+	say := func(who string) { got = append(got, fmt.Sprintf("%s%d%s", who, a.round, a.agreed)) }
+	code := a.planned(func() int {
+		say("outer")
+		if a.round > 1 {
+			return exitCancelled
+		}
+		if c := a.planned(func() int {
+			say("inner")
+			a.agreed = "+agreed"
+			if a.round < 3 {
+				return exitReplan
+			}
+			return exitOK
+		}); c != exitOK {
+			t.Errorf("inner: exit %d", c)
+		}
+		say("outer")
+		a.agreed = "+agreed"
+		return exitReplan
+	})
+	want := "outer1 inner1 inner2+agreed inner3+agreed outer1 outer2+agreed"
+	if s := strings.Join(got, " "); s != want || code != exitCancelled || a.round != 0 || a.agreed != "" {
+		t.Errorf("exit %d, round %d %q:\n%s, want\n%s", code, a.round, a.agreed, s, want)
+	}
 }
 
 func TestRun(t *testing.T) {
@@ -43,7 +76,7 @@ func TestRun(t *testing.T) {
 		{"update now", 1000, exitUsage, "takes no arguments"},
 		{"list --installed --updates", 1000, exitUsage, "one filter at most"},
 		{"list --everything", 1000, exitUsage, "unknown filter --everything"},
-		{"search", 1000, exitUsage, "dovy list --all shows everything"},
+		{"search", 1000, exitUsage, "whole catalog: dovy list --all"},
 		{"search nvidia --installed", 1000, exitUsage, "takes one word"},
 		{"search --installed", 1000, exitUsage, "takes no options"},
 		{"show", 1000, exitUsage, "needs one recipe"},
@@ -187,6 +220,21 @@ func TestUpdateUntrusted(t *testing.T) {
 	for _, w := range []string{"unchanged; no catalog yet", "check the maintainer keys in /etc/dovy/keys.d"} {
 		if !strings.Contains(b.String(), w) {
 			t.Errorf("lacks %q:\n%s", w, b)
+		}
+	}
+}
+
+// The list offers what dovy upgrade does: an older dovy is not an update, an
+// older version of another recipe is one, taken back by the catalog.
+func TestNewer(t *testing.T) {
+	for _, c := range []struct{ name, version, installed, want string }{
+		{"dovy", "1.3.3", "1.4.0-1~dovy13", ""},
+		{"dovy", "1.4.1", "1.4.0-1~dovy13", "1.4.1"},
+		{"dovy", "1.4.0", "1.4.0-1~dovy13", ""},
+		{"fzf", "0.75.0", "0.76.0-1~dovy13", "0.75.0"},
+	} {
+		if got := newer(&catalog.Recipe{Name: c.name, Version: c.version}, c.installed); got != c.want {
+			t.Errorf("%s %s, installed %s: %q, want %q", c.name, c.version, c.installed, got, c.want)
 		}
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 )
 
 type Action struct {
@@ -81,18 +82,80 @@ func Simulate(opts []string, args ...string) (string, error) {
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("apt-get -s: %s", firstError(errb.String(), err))
+		why := Errors(errb.String(), err)
+		if u := unmet(out.String()); len(u) > 0 { // the packages, not only that some are broken
+			why = strings.Join(u, "\n")
+		}
+		return "", fmt.Errorf("apt-get -s: %s", why)
 	}
 	return out.String(), nil
 }
 
-func firstError(s string, err error) string {
-	for _, l := range strings.Split(s, "\n") {
-		if strings.HasPrefix(l, "E: ") {
-			return strings.TrimPrefix(l, "E: ")
+// Errors is apt's failure in one line: the first E: line, else the first W:
+// line, and how many more; else err.
+func Errors(out string, err error) string {
+	said := map[string][]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if kind, v, _ := strings.Cut(l, ": "); (kind == "E" || kind == "W") && !sumsUp(v) && !contains(said[kind], v) {
+			said[kind] = append(said[kind], v)
+		}
+	}
+	for _, kind := range []string{"E", "W"} {
+		switch n := len(said[kind]); {
+		case n == 1:
+			return said[kind][0]
+		case n > 1:
+			return fmt.Sprintf("%s (and %d more)", said[kind][0], n-1)
 		}
 	}
 	return err.Error()
+}
+
+// sumsUp: apt's last line after others that say what failed.
+func sumsUp(l string) bool {
+	return strings.HasPrefix(l, "Some index files failed to download") || strings.HasPrefix(l, "Some files failed to download") ||
+		strings.HasPrefix(l, "Unable to fetch some archives")
+}
+
+// Warning reads one of apt's own warnings.
+func Warning(l string) (string, bool) {
+	v, ok := strings.CutPrefix(l, "W: ")
+	return v, ok && !sumsUp(v)
+}
+
+// Failure is a failed apt-get run, with apt's reason.
+type Failure struct {
+	Reason string
+	Gone   bool // a mirror no longer has a file that the lists name: they are out of date
+}
+
+func (f Failure) Error() string { return f.Reason }
+
+// unmet are the dependencies apt could not satisfy: "a: Depends: b but it is
+// not installable".
+func unmet(out string) []string {
+	var u []string
+	in := false
+	for _, l := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(l, "The following packages have unmet dependencies"):
+			in = true
+		case in && strings.HasPrefix(l, " "):
+			u = append(u, strings.Replace(strings.TrimSpace(l), " : ", ": ", 1))
+		default:
+			in = false
+		}
+	}
+	return u
+}
+
+func contains(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 type Size struct{ Download, Installed int64 }
@@ -181,14 +244,19 @@ func ParseStatus(l string) (s Status, ok bool) {
 var chatter = []string{
 	"Reading package lists", "Building dependency tree", "Reading state information",
 	"The following ", "Suggested packages", "Recommended packages", "Use '",
-	"0 upgraded", "Need to get", "After this operation", "Fetched ", "Download complete",
+	"Need to get", "After this operation", "Fetched ", "Download complete",
 	"Selecting previously", "(Reading database", "Preparing to unpack", "Unpacking ",
 	"Setting up ", "Processing triggers", "Removing ", "Purging configuration",
 	"Get:", "Hit:", "Ign:", "Err:",
+	"Preconfiguring packages", "apt-listchanges: Reading", "Extracting templates from packages",
+	"dpkg: warning: downgrading ", "N: ", "W: Some index files failed to download",
 }
 
+// totals is apt's own summary, "17 upgraded, 0 newly installed, ...": the plan has it.
+var totals = regexp.MustCompile(`^\d+ upgraded, \d+ newly installed`)
+
 func Chatter(l string) bool {
-	if strings.HasPrefix(l, "  ") || strings.TrimSpace(l) == "" {
+	if strings.HasPrefix(l, "  ") || strings.TrimSpace(l) == "" || totals.MatchString(l) {
 		return true
 	}
 	for _, c := range chatter {
@@ -274,37 +342,102 @@ func Lines(r io.Reader, log io.Writer, fn func(string)) {
 	}
 }
 
-// Run uses fd 3 for apt's status, duplicated after sudo (which closes fds above 2):
-// apt closes the status fd for maintainer scripts, so it cannot be stdout.
+// lockRe: apt waits for dpkg's lock itself, saying so every second; on the lists'
+// and archives' locks it gives up at once.
+var lockRe = regexp.MustCompile(`Could not get lock \S+(?: It is held by process (\d+)(?: \((.*?)\))?| - open \(11:)`)
+
+// Holder reads who holds a lock apt could not get: "packagekitd (process 1375)".
+func Holder(l string) (string, bool) {
+	m := lockRe.FindStringSubmatch(l)
+	switch {
+	case m == nil:
+		return "", false
+	case m[1] == "":
+		return "another program", true
+	case m[2] == "":
+		return "process " + m[1], true
+	}
+	return m[2] + " (process " + m[1] + ")", true
+}
+
+// Poll is how often a lock another program holds is tried again.
+var Poll = time.Second
+
+// Run runs apt-get as root and waits for a lock another program holds: apt gives
+// up on one before changing anything.
 func Run(log io.Writer, fn func(string), args ...string) error {
-	cmd := exec.Command("sudo", append([]string{"--", "env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", `exec apt-get "$@" 3>&1`, "apt-get"}, args...)...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // Ctrl-C reaches dovy only; apt finishes the transaction
-	r, w := io.Pipe()
-	cmd.Stdout, cmd.Stderr = w, w
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt)
-	defer signal.Stop(sig)
+	defer func() { signal.Stop(sig); close(sig) }()
 	running.Add(1)
 	defer running.Add(-1)
-	if err := cmd.Start(); err != nil {
-		return err
-	}
+	fetching := args[0] == "update" || contains(args, "--download-only")
 	go func() {
 		for range sig {
-			if !interrupted.Swap(true) {
-				fn("Ctrl-C: finishing the current apt transaction, then stopping.")
+			if !interrupted.Swap(true) && !fetching {
+				fn("Ctrl-C: finishing the current apt transaction, then stopping")
 			}
 		}
 	}()
+	for {
+		busy := false
+		var errs []string // for the caller to say, with what it means
+		err := run(log, func(l string) {
+			_, waits := Holder(l)
+			e := strings.HasPrefix(l, "E: ")
+			switch {
+			case waits:
+				busy = busy || e
+				fn(l)
+			case e:
+				errs = append(errs, l)
+			case !busy: // else what follows from it
+				fn(l)
+			}
+		}, fetching, args)
+		if err == nil {
+			for _, l := range errs {
+				fn(l)
+			}
+			return nil
+		}
+		f := Failure{Reason: "apt-get " + args[0] + ": " + Errors(strings.Join(errs, "\n"), err)}
+		for _, l := range errs {
+			f.Gone = f.Gone || strings.Contains(l, "Failed to fetch") && strings.Contains(l, " 404 ")
+		}
+		if !busy || interrupted.Load() {
+			return f
+		}
+		if time.Sleep(Poll); interrupted.Load() {
+			return f
+		}
+	}
+}
+
+// run uses fd 3 for apt's status, duplicated after sudo (which closes fds above 2):
+// apt closes the status fd for maintainer scripts, so it cannot be stdout.
+func run(log io.Writer, fn func(string), fetching bool, args []string) error {
+	cmd := exec.Command("sudo", append([]string{"--", "env", "DEBIAN_FRONTEND=noninteractive", "sh", "-c", `exec apt-get "$@" 3>&1`, "apt-get"}, args...)...)
+	// Ctrl-C stops a download at once; a transaction is finished.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: !fetching}
+	r, w := io.Pipe()
+	cmd.Stdout, cmd.Stderr = w, w
+	if err := cmd.Start(); err != nil {
+		return err
+	}
 	done := make(chan struct{})
 	go func() { Lines(r, log, fn); close(done) }()
 	err := cmd.Wait()
 	w.Close()
 	<-done
-	if err != nil {
-		return fmt.Errorf("apt-get %s: %w", args[0], err)
-	}
-	return nil
+	return err
+}
+
+// KeepsDownloads reports whether apt is configured to keep downloads. dovy keeps
+// its own too then, and only then.
+func KeepsDownloads() bool {
+	out, _ := exec.Command("apt-config", "shell", "KEEP", "APT::Keep-Downloaded-Packages/b").Output()
+	return strings.Contains(string(out), "'true'")
 }
 
 // Options waits for apt's lock and keeps the user's changed config files.

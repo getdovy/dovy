@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/getdovy/dovy/internal/apt"
@@ -23,8 +24,7 @@ type Box struct {
 	Phase    func(name string) // told when a step really runs: a cached one is never named
 }
 
-// The phases a build goes through; each has its own time, so a countdown
-// from the last build is not thrown by a cached step.
+// A build's phases, timed separately: a cached step does not skew the countdown.
 const (
 	PhaseBase  = "preparing the sandbox"
 	PhaseLayer = "installing build tools"
@@ -40,6 +40,19 @@ func (b *Box) phase(name string) {
 // userns maps the user to root and the subuid range to the rest, so dpkg works inside.
 var userns = []string{"unshare", "--map-auto", "--map-root-user", "--mount", "--pid", "--fork", "--kill-child"}
 
+// mapped runs a short command as userns's root. Without user namespaces unshare
+// fails but its helper keeps the output open: the group is killed.
+func mapped(args ...string) ([]byte, error) {
+	cmd := exec.Command(userns[0], append(userns[1:], args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second // counted from its end
+	out, err := cmd.CombinedOutput()
+	if err != nil && cmd.Process != nil {
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return out, err
+}
+
 func Check() error {
 	var missing []string // all at once: one command for the user
 	for _, t := range []struct{ cmd, pkg string }{{"mmdebstrap", "mmdebstrap"}, {"newuidmap", "uidmap"}} {
@@ -50,8 +63,7 @@ func Check() error {
 	if len(missing) > 0 {
 		return fmt.Errorf("source builds need %s: sudo apt install %s", strings.Join(missing, " and "), strings.Join(missing, " "))
 	}
-	out, err := exec.Command(userns[0], append(userns[1:], "true")...).CombinedOutput()
-	if err != nil {
+	if out, err := mapped("true"); err != nil {
 		return fmt.Errorf("source builds need user namespaces and a subuid range (/etc/subuid): %s", strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -81,13 +93,11 @@ func (b *Box) Base() error {
 	}
 	tar := filepath.Join(b.Dir, "base.tar")
 	defer os.Remove(tar)
-	// The packages of the last base are given to mmdebstrap and the new
-	// ones kept, in the folder the build layers use: a new base then takes
-	// 30 s, not 2 min. apt checks each against the index; the base's tar
-	// holds none of them. They pass through folders of .deb files only,
-	// copied by mmdebstrap itself, as the user: its shell hooks run as a
-	// sandbox user that cannot enter a private home, and the layers' apt
-	// leaves a partial/ folder only its own user can read.
+	// The last base's packages are given to mmdebstrap and the new ones kept: a new
+	// base takes 30 s, not 2 min. apt checks each against the index. mmdebstrap
+	// copies them itself, as the user: its shell hooks run as a sandbox user that
+	// cannot enter a private home, and the layers' apt leaves an unreadable
+	// partial/ folder.
 	arch := b.archives()
 	in, out := filepath.Join(b.Dir, "base-in"), filepath.Join(b.Dir, "base-out")
 	for _, d := range []string{in, out} {
@@ -177,6 +187,38 @@ func pruneArchives(dir string) {
 	for _, d := range debs {
 		f := strings.Split(strings.TrimSuffix(filepath.Base(d), ".deb"), "_")
 		if len(f) == 3 && !keep[d] {
+			os.Remove(d)
+		}
+	}
+}
+
+// Trim deletes what grows with each build: layers, build tools' packages, and
+// leftovers of interrupted builds. The base and its packages stay.
+func Trim(dir string) {
+	left, _ := filepath.Glob(filepath.Join(dir, "run-*"))
+	for _, n := range []string{"layers", "base-in", "base-out", "base.tar"} {
+		left = append(left, filepath.Join(dir, n))
+	}
+	for _, p := range left {
+		Remove(p)
+	}
+	status, err := os.ReadFile(filepath.Join(dir, "base", "var/lib/dpkg/status"))
+	if err != nil {
+		return
+	}
+	own := map[string]bool{}
+	for _, st := range strings.Split(string(status), "\n\n") {
+		f := map[string]string{}
+		for _, l := range strings.Split(st, "\n") {
+			if k, v, ok := strings.Cut(l, ": "); ok {
+				f[k] = v
+			}
+		}
+		own[f["Package"]+"_"+strings.ReplaceAll(f["Version"], ":", "%3a")+"_"+f["Architecture"]+".deb"] = true
+	}
+	debs, _ := filepath.Glob(filepath.Join(dir, "archives", "*.deb"))
+	for _, d := range debs {
+		if !own[filepath.Base(d)] {
 			os.Remove(d)
 		}
 	}
@@ -302,7 +344,7 @@ func Remove(path string) error {
 	if err := os.RemoveAll(path); err == nil {
 		return nil
 	}
-	out, err := exec.Command(userns[0], append(userns[1:], "rm", "-rf", path)...).CombinedOutput()
+	out, err := mapped("rm", "-rf", path)
 	if err != nil {
 		return fmt.Errorf("removing %s: %s", path, strings.TrimSpace(string(out)))
 	}

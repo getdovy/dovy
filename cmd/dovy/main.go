@@ -3,7 +3,6 @@ package main
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -27,6 +26,7 @@ const (
 	exitRefused   = 3
 	exitCancelled = 4
 	exitRestart   = 5 // dovy upgraded itself: the new one carries on (never shown)
+	exitReplan    = 6 // apt's packages changed since the plan: it is made again (never shown)
 )
 
 // Restarted marks the run started after dovy upgraded itself.
@@ -38,9 +38,8 @@ const (
 const usage = `usage: dovy <command> [arguments]
 
 Commands:
-  install <recipe>...  plan, confirm, install; --reinstall installs again
-                       what is installed, --restore-config also brings
-                       back dovy's config files
+  install <recipe>...  plan, confirm, install; --reinstall installs again,
+                       --restore-config also restores config files
   remove <recipe>...   plan, confirm, remove
   update               fetch and verify the catalog; changes nothing
   upgrade              one plan for everything
@@ -49,7 +48,7 @@ Commands:
   search <word>        search names and descriptions
   show <recipe>        details; --recipe prints the recipe, --diff the changes
   check                report problems; changes nothing
-  clean                delete dovy's downloads and builds in your cache
+  clean                delete dovy's cache and, once confirmed, apt's
 
 Options:
   --help     this help
@@ -130,7 +129,7 @@ func list(args []string) string {
 func search(args []string) string {
 	switch {
 	case len(args) == 0:
-		return "needs a word; dovy list --all shows everything"
+		return "needs a word; whole catalog: dovy list --all"
 	case len(args) > 1:
 		return "takes one word"
 	case strings.HasPrefix(args[0], "-"):
@@ -159,12 +158,13 @@ func show(args []string) string {
 	return ""
 }
 
-// Ctrl-C outside apt cancels; during apt, apt.Run answers; while holding,
-// the transaction's last steps finish.
+// Ctrl-C outside apt cancels; during apt, apt.Run answers; while holding, the
+// current step finishes and stopping is set.
 var (
-	tempMu  sync.Mutex
-	temps   []string
-	holding atomic.Bool
+	tempMu   sync.Mutex
+	temps    []string
+	holding  atomic.Bool
+	stopping atomic.Bool
 )
 
 func track(dir string) {
@@ -173,19 +173,30 @@ func track(dir string) {
 	tempMu.Unlock()
 }
 
-func cancelOnInterrupt(out io.Writer) {
+// workdir is a run's temporary folder; its caller removes it, or Ctrl-C does.
+func workdir() (string, error) {
+	tmp, err := os.MkdirTemp("", "dovy-")
+	if err == nil {
+		track(tmp)
+	}
+	return tmp, err
+}
+
+func cancelOnInterrupt(out *ui.UI) {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		for range sig {
 			if apt.Running() || holding.Load() {
+				stopping.Store(true)
 				continue
 			}
 			tempMu.Lock()
 			for _, d := range temps {
 				os.RemoveAll(d)
 			}
-			fmt.Fprintln(out, "\nCancelled. Nothing changed.")
+			out.Blank() // after the ^C
+			out.Cancelled()
 			os.Exit(exitCancelled)
 		}
 	}()
@@ -193,7 +204,7 @@ func cancelOnInterrupt(out io.Writer) {
 
 func main() {
 	out, errs := ui.New(os.Stdout), ui.New(os.Stderr)
-	cancelOnInterrupt(out.Out)
+	cancelOnInterrupt(out)
 	ui.Grace = 150 * time.Millisecond
 	catalog.Running = version
 	a, err := newApp(out, errs)
@@ -208,6 +219,19 @@ func main() {
 		code = exitFailed
 	}
 	os.Exit(code)
+}
+
+// planned runs a command that makes a plan, again when packages changed after it
+// was confirmed. Calls nest: an unfinished operation runs first.
+func (a *app) planned(command func() int) int {
+	round := a.round
+	a.agreed = ""
+	defer func() { a.round, a.agreed = round, "" }()
+	for a.round = 1; ; a.round++ {
+		if code := command(); code != exitReplan {
+			return code
+		}
+	}
 }
 
 func run(args []string, a *app, euid int) int {
@@ -241,14 +265,14 @@ func run(args []string, a *app, euid int) int {
 	// dovy runs as the user and asks for sudo itself.
 	if euid == 0 {
 		errs.Fail("dovy runs as root", "unchanged",
-			"run dovy as a regular user; it asks for sudo when needed", "")
+			"run as a regular user; sudo is used when needed", "")
 		return exitRefused
 	}
 	switch args[0] {
 	case "install":
-		return a.install(rest)
+		return a.planned(func() int { return a.install(rest) })
 	case "remove":
-		return a.remove(rest)
+		return a.planned(func() int { return a.remove(rest) })
 	case "update":
 		return a.update()
 	case "list":
@@ -258,7 +282,7 @@ func run(args []string, a *app, euid int) int {
 	case "show":
 		return a.show(rest)
 	case "upgrade":
-		return a.upgrade()
+		return a.planned(a.upgrade)
 	case "check":
 		return a.check()
 	case "clean":

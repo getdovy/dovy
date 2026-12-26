@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -61,6 +62,7 @@ func TestPlanWide(t *testing.T) {
 
 func TestPlanNarrow(t *testing.T) {
 	u, b := newUI(60)
+	u.Wrap = true
 	unused := []Row{deps[0], deps[2], deps[4], deps[5], deps[7], deps[8], deps[9]}
 	u.Plan([]Section{
 		{Red, "Removing", []Row{{"steam", "1.0.0.85-1~dovy1", "dovy", "4.2 MiB", "purged"}}},
@@ -171,6 +173,28 @@ func TestGridTallHeader(t *testing.T) {
 	}
 }
 
+// A recipe keeps its line: the text after it is cut, and goes under it in a
+// terminal with no room left for it.
+func TestGridNarrow(t *testing.T) {
+	rows := [][4]string{{"git-credential-manager", "2.8.0-1~dovy13", "installed", ""}, {"firefox", "1-1~dovy13", "installed", "packages.mozilla.org repository"}}
+	for w, want := range map[int]string{
+		70: "  Recipe                  Version         Status     Note\n" +
+			"  git-credential-manager  2.8.0-1~dovy13  installed\n" +
+			"  firefox                 1-1~dovy13      installed  packages.mozil...\n",
+		60: "  Recipe                  Version         Status\n" +
+			"  git-credential-manager  2.8.0-1~dovy13  installed\n" +
+			"  firefox                 1-1~dovy13      installed\n" +
+			"    packages.mozilla.org repository\n",
+	} {
+		u, b := newUI(w)
+		u.Wrap = true
+		u.Grid("Installed (2)", [4]string{"Recipe", "Version", "Status", "Note"}, rows)
+		if _, got, _ := strings.Cut(b.String(), "\n"); got != want {
+			t.Errorf("%d columns, got:\n%s\nwant:\n%s", w, got, want)
+		}
+	}
+}
+
 // Commands are never wrapped: a line break inside one breaks it when pasted.
 func TestCommandsNotWrapped(t *testing.T) {
 	var b bytes.Buffer
@@ -178,5 +202,154 @@ func TestCommandsNotWrapped(t *testing.T) {
 	(&UI{Out: &b, Width: 40, Wrap: true}).Commands("", "Setup", []Pair{{"fzf", cmd}, {"", "second line"}})
 	if !strings.Contains(b.String(), "  fzf  "+cmd+"\n") || !strings.Contains(b.String(), "       second line\n") {
 		t.Errorf("got:\n%s", b.String())
+	}
+}
+
+// Real packages of Debian 13: one long version or name no longer changes how
+// every other package is shown.
+var long = []Row{
+	{"mpv", "0.40.0-3+deb13u1", "Debian", "1.4 MiB", ""},
+	{"libasound2t64", "1.2.14-1", "Debian", "400 KiB", ""},
+	{"libldb2", "2:2.11.0+samba4.22.11+dfsg-0+deb13u2", "Debian", "142 KiB", "upgrades 2:2.11.0+samba4.22.6+dfsg-0+deb13u1"},
+	{"libwbclient0", "2:4.22.11+dfsg-0+deb13u2", "Debian", "60 KiB", ""},
+	{"network-manager-config-connectivity-debian", "1.52.1-1", "Debian", "20 KiB", ""},
+	{"libvulkan1", "1.4.309.0-1", "Debian", "151 KiB", ""},
+}
+
+// Once something has changed, no message says that nothing did.
+func TestChanged(t *testing.T) {
+	defer Changed.Store(nil)
+	u, b := newUI(80)
+	u.Cancelled()
+	u.Fail("x", "unchanged; the build is kept", "y", "")
+	now := "dovy-i386 installed; nothing else changed"
+	Changed.Store(&now)
+	u.Cancelled()
+	u.Fail("x", "unchanged; the build is kept", "y", "")
+	for _, want := range []string{"Cancelled. Nothing changed.\n", "System       unchanged; the build is kept\n",
+		"Cancelled. dovy-i386 installed; nothing else changed.\n", "System       dovy-i386 installed; nothing else changed; the build is kept\n"} {
+		if strings.Count(b.String(), want) != 1 {
+			t.Errorf("no %q in:\n%s", want, b.String())
+		}
+	}
+}
+
+func TestPlanLong(t *testing.T) {
+	for _, w := range []int{100, 80, 50} {
+		u, b := newUI(w)
+		u.Wrap = true
+		u.Plan([]Section{{Green, "Installing dependencies", long}})
+		golden(t, fmt.Sprintf("plan_long_%d.golden", w), b.String())
+		for _, l := range strings.Split(b.String(), "\n") {
+			if width(l) > w {
+				t.Errorf("%d columns: %q", width(l), l)
+			}
+		}
+		if strings.Count(b.String(), "Package") != 1 {
+			t.Errorf("%d columns: no header:\n%s", w, b.String())
+		}
+	}
+	// A log or a pipe has whole lines: a row for each package.
+	u, b := newUI(80)
+	u.Plan([]Section{{Green, "Installing dependencies", long}})
+	if n := strings.Count(b.String(), "\n"); n != 1+1+len(long)+1+1 {
+		t.Errorf("%d lines:\n%s", n, b.String())
+	}
+}
+
+// A repository can call itself anything: its name goes under its own row, and
+// the other rows keep their columns.
+func TestPlanSource(t *testing.T) {
+	name := "namespaces/moz-fx-productdelivery-pr-38b5/repositories/mozilla"
+	rows := append([]Row{{"firefox", "162.0.2~build1", name, "91.3 MiB", "upgrades 162.0.1~build1"}}, long...)
+	for _, w := range []int{100, 80} {
+		u, b := newUI(w)
+		u.Wrap = true
+		u.Plan([]Section{{Green, "Installing dependencies", rows}})
+		golden(t, fmt.Sprintf("plan_source_%d.golden", w), b.String())
+		for _, l := range strings.Split(b.String(), "\n") {
+			if width(l) > w {
+				t.Errorf("%d columns: %q", width(l), l)
+			}
+		}
+	}
+}
+
+func TestShare(t *testing.T) {
+	head := [3]int{7, 7, 6}
+	for _, c := range []struct {
+		rows [][3]int
+		room int
+		want [3]int
+	}{
+		{[][3]int{head, {20, 30, 9}}, 59, [3]int{20, 30, 9}},                              // fits
+		{[][3]int{head, {40, 10, 6}, {20, 25, 6}, {18, 24, 6}}, 56, [3]int{20, 25, 6}},    // one long name
+		{[][3]int{head, {20, 40, 6}, {21, 25, 6}, {18, 24, 6}}, 56, [3]int{21, 25, 6}},    // one long version
+		{[][3]int{head, {7, 14, 62}, {20, 25, 6}, {18, 24, 15}}, 60, [3]int{20, 25, 15}},  // one long source
+		{[][3]int{head, {7, 14, 62}, {20, 25, 6}, {18, 24, 15}}, 107, [3]int{20, 25, 62}}, // with room for it
+		{[][3]int{head, {60, 60, 60}}, 50, head},                                          // none fits
+		{[][3]int{head, {60, 60, 60}}, 5, head},                                           // no room at all
+	} {
+		if w := share(c.rows, c.room); w != c.want {
+			t.Errorf("%v in %d: %v, want %v", c.rows, c.room, w, c.want)
+		}
+	}
+}
+
+func TestPairsLong(t *testing.T) {
+	rows := []Pair{
+		{"download.docker.com repository, not pinned", "docker"},
+		{"config restored: /etc/sysctl.d/99-dovy.conf, /etc/default/scx, /etc/modprobe.d/nvidia.conf", "dovy-defaults; edited copies kept as <file>.dpkg-old"},
+		{"i386 architecture", "steam, heroic, lutris, faugus-launcher, python3-umu-launcher, gamemode, mangohud"},
+	}
+	for _, w := range []int{100, 60, 40} {
+		u, b := newUI(w)
+		u.Wrap = true
+		u.Pairs(Cyan, "System changes", rows)
+		golden(t, fmt.Sprintf("pairs_long_%d.golden", w), b.String())
+		for _, l := range strings.Split(b.String(), "\n") {
+			if width(l) > w {
+				t.Errorf("%d columns: %q", width(l), l)
+			}
+		}
+	}
+}
+
+// What packages' scripts print stays under the rows and leaves the terminal alone.
+func TestTool(t *testing.T) {
+	var b bytes.Buffer
+	u := &UI{Out: &b, Width: 50, Wrap: true}
+	u.Tool("update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/editor (editor) in auto mode")
+	u.Tool("\033]0;title\007\033[1;31mred\033[0m\033[2J\ttext\a")
+	u.Tool(" 10%\r 55%\r100% done\r")
+	u.Tool("Traitement\u00a0: d\u00e9j\u00e0 vu")
+	u.Tool("\033[0m\r")
+	want := `    update-alternatives: using /usr/bin/vim.basic
+    to provide /usr/bin/editor (editor) in auto
+    mode
+    red text
+    100% done
+    Traitement\u00a0: d\u00e9j\u00e0 vu
+`
+	if got := b.String(); got != strings.NewReplacer(`\u00a0`, "\u00a0", `\u00e9`, "\u00e9", `\u00e0`, "\u00e0").Replace(want) {
+		t.Errorf("got:\n%s", got)
+	}
+}
+
+// A tool's error of several lines stays under its column.
+func TestErrorLines(t *testing.T) {
+	u, b := newUI(80)
+	u.Fail("dpkg-deb: error\ndpkg-deb: no space left\n", "unchanged", "free disk space", "")
+	if !strings.Contains(b.String(), "  Failed       dpkg-deb: error\n               dpkg-deb: no space left\n  System       unchanged\n") {
+		t.Errorf("got:\n%s", b.String())
+	}
+}
+
+// Questions read one line each, so piped answers reach the second one.
+func TestConfirmTwice(t *testing.T) {
+	u, _ := newUI(80)
+	in := strings.NewReader("y\nyes\n")
+	if !u.Confirm(in) || !u.Confirm(in) || u.Confirm(in) {
+		t.Error("y, yes, end of input")
 	}
 }

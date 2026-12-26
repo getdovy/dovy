@@ -61,11 +61,13 @@ func machine(r *catalog.Recipe) string {
 // turing checks every NVIDIA GPU against the open-module table at the version
 // apt plans to install (ADR 0017).
 func (t *txn) turing() (string, error) {
-	need := false
+	var need []*catalog.Recipe
 	for _, r := range t.build {
-		need = need || r.Hardware == "nvidia-turing"
+		if r.Hardware == "nvidia-turing" {
+			need = append(need, r)
+		}
 	}
-	if !need {
+	if len(need) == 0 {
 		return "", nil
 	}
 	v := ""
@@ -78,7 +80,7 @@ func (t *txn) turing() (string, error) {
 		v = t.inst[openModule].Version
 	}
 	if v == "" {
-		return "", fmt.Errorf("the plan has no %s", openModule)
+		return "needs NVIDIA's open driver, neither installed nor in the plan|" + cameWith(need, t.recipes), nil
 	}
 	v = upstream(v)
 	b, err := fetch.Bytes(hardware.ReadmeURL(v), 4<<20)
@@ -98,12 +100,29 @@ func (t *txn) turing() (string, error) {
 		for _, g := range u {
 			s = append(s, g.String())
 		}
-		return "not Turing or newer, so not covered by NVIDIA's open driver " + v + "|" + strings.Join(s, ", "), nil
+		return "older than Turing, not supported by NVIDIA's open driver " + v + "|" + strings.Join(s, ", "), nil
 	}
 	return "", nil
 }
 
-// dovy runs nothing for Secure Boot; it only explains what recipes need.
+// cameWith names the recipes that bring these along: a recipe that only sets
+// up a driver is asked for through the driver's.
+func cameWith(need []*catalog.Recipe, rs map[string]*catalog.Recipe) string {
+	var names []string
+	for _, n := range sortedKeys(rs) {
+		for _, r := range need {
+			if contains(rs[n].Depends, r.Name) && !contains(names, n) {
+				names = append(names, n)
+			}
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "comes with: dovy install " + strings.Join(names, " or ")
+}
+
+// dovy runs nothing for Secure Boot; it explains what recipes need.
 func secureBoot(rs []*catalog.Recipe) []ui.Pair {
 	var p []ui.Pair
 	if !hardware.SecureBoot(sysRoot) {
@@ -115,10 +134,10 @@ func secureBoot(rs []*catalog.Recipe) []ui.Pair {
 			if enrolled("/var/lib/dkms/mok.pub") {
 				continue
 			}
-			p = append(p, ui.Pair{Item: r.Name, Reason: "Secure Boot is on: enroll DKMS's key once, " +
-				"sudo mokutil --import /var/lib/dkms/mok.pub, then reboot and confirm it in the blue MOK screen"})
+			p = append(p, ui.Pair{Item: r.Name, Reason: "Secure Boot is on; enroll DKMS's key once: " +
+				"sudo mokutil --import /var/lib/dkms/mok.pub, then reboot and confirm in the MOK screen"})
 		case "unsigned-kernel":
-			p = append(p, ui.Pair{Item: r.Name, Reason: "Secure Boot is on: this kernel is unsigned; turn Secure Boot off in the firmware to boot it"})
+			p = append(p, ui.Pair{Item: r.Name, Reason: "Secure Boot is on; this unsigned kernel boots only with it off"})
 		}
 	}
 	return p
@@ -224,12 +243,13 @@ func (t *txn) listsDir() string {
 			return v
 		}
 	}
-	return "/var/lib/apt/lists"
+	return systemLists
 }
 
-// apt's simulation names a source by its Release Label, or Origin without one.
-func originOf(lists, host string) string {
-	m, _ := filepath.Glob(filepath.Join(lists, host+"_*Release"))
+// apt's simulation names a source by its Release Label, else Origin; apt.Parse
+// keeps it up to a colon or comma. start is the prefix of the source's files.
+func originOf(lists, start string) string {
+	m, _ := filepath.Glob(filepath.Join(lists, start+"_*Release"))
 	for _, p := range m {
 		b, err := os.ReadFile(p)
 		if err != nil {
@@ -238,7 +258,9 @@ func originOf(lists, host string) string {
 		origin := ""
 		for _, l := range strings.Split(string(b), "\n") {
 			if v, ok := strings.CutPrefix(l, "Label:"); ok {
-				return strings.TrimSpace(v)
+				v, _, _ = strings.Cut(strings.TrimSpace(v), ":")
+				v, _, _ = strings.Cut(v, ",")
+				return v
 			}
 			if v, ok := strings.CutPrefix(l, "Origin:"); ok {
 				origin = strings.TrimSpace(v)

@@ -93,15 +93,6 @@ func TestRetry(t *testing.T) {
 	}
 }
 
-func TestStale(t *testing.T) {
-	keep := strings.Repeat("a", 64)
-	old := strings.Repeat("b", 64)
-	got := stale([]string{keep, old, ".part-123", strings.Repeat("B", 64), "notes"}, map[string]bool{keep: true})
-	if strings.Join(got, " ") != old {
-		t.Errorf("got %v", got)
-	}
-}
-
 func TestDropBuilt(t *testing.T) {
 	cache := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", cache)
@@ -112,8 +103,8 @@ func TestDropBuilt(t *testing.T) {
 	for _, p := range []string{built, part, kept} {
 		os.WriteFile(p, nil, 0o644)
 	}
-	tx := &txn{prebuilt: map[string]string{"a": built, "c": kept}, parts: map[string]string{"b": part}}
-	tx.dropBuilt() // a plan not carried out: everything it made
+	tx := &txn{prebuilt: map[string]string{"a": built, "c": kept}, parts: map[string]string{"b": part, "unbuilt": ""}}
+	tx.dropBuilt()
 	for _, p := range []string{built, part} {
 		if _, err := os.Stat(p); err == nil {
 			t.Errorf("%s kept", p)
@@ -122,13 +113,54 @@ func TestDropBuilt(t *testing.T) {
 	if _, err := os.Stat(kept); err != nil {
 		t.Error("deleted a file outside the cache")
 	}
-	os.WriteFile(built, nil, 0o644)
-	os.WriteFile(part, nil, 0o644)
-	(&txn{}).dropBuilt(built) // a run that succeeded: what it published
-	if _, err := os.Stat(built); err == nil {
-		t.Error("published build kept")
+}
+
+// After a run that succeeded: the cache is empty but for logs and the
+// sandbox's base, and its folders stay, which may be links.
+func TestDropCache(t *testing.T) {
+	cache, disk := t.TempDir(), t.TempDir()
+	os.Symlink(disk, filepath.Join(cache, "sources"))
+	for _, f := range []string{"sources/" + strings.Repeat("a", 64), "sources/" + strings.Repeat("b", 64) + ".part", "sources/.part-1", "vendor/gh/x",
+		"debs/a.deb", "build/left/DEBIAN/control", "logs/kernel.log", "sandbox/base.id", "sandbox/base/var/lib/dpkg/status", "sandbox/layers/a/key", "sandbox/archives/gcc_1_amd64.deb"} {
+		p := filepath.Join(cache, f)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if _, err := os.Stat(part); err != nil {
-		t.Error("deleted a build not given")
+	dropCache(cache)
+	left, _ := exec.Command("find", "-L", cache, "-type", "f", "-printf", "%P ").Output()
+	if got := strings.Fields(string(left)); len(got) != 3 || !strings.Contains(string(left), "logs/kernel.log") || strings.Contains(string(left), "gcc") {
+		t.Errorf("left: %v", got)
+	}
+	if fi, err := os.Lstat(filepath.Join(cache, "sources")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Error("the link to another disk is gone")
+	}
+	dropCache(filepath.Join(cache, "none"))
+}
+
+// What a run may delete from the local repository.
+func TestDownloaded(t *testing.T) {
+	repack := &catalog.Repository{Repack: true}
+	for _, c := range []struct {
+		r    *catalog.Recipe
+		want bool
+	}{
+		{&catalog.Recipe{Kind: catalog.UpstreamBinary}, true},
+		{&catalog.Recipe{Kind: catalog.VendorRepository, Repo: repack}, true},
+		{&catalog.Recipe{Kind: catalog.VendorRepository, Repo: &catalog.Repository{}}, false}, // holds a source and a key
+		{&catalog.Recipe{Kind: catalog.UpstreamBuild}, false},
+		{&catalog.Recipe{Kind: catalog.TestingRebuild}, false},
+		{&catalog.Recipe{Kind: catalog.LocalBuild}, false},
+		{&catalog.Recipe{Kind: catalog.Setup}, false},
+		{nil, false}, // dropped from the catalog
+	} {
+		if downloaded(c.r) != c.want {
+			t.Errorf("%+v: want %v", c.r, c.want)
+		}
+	}
+	got := ours(map[string]pkgInfo{"gh": {Version: "2", Recipe: "gh"}, "dovy-i386": {Version: "1", Capability: "i386"}, "libx:amd64": {Version: "3", Recipe: "x"}, "vim": {Version: "9"}})
+	if len(got) != 3 || got["libx"] != "3" || got["dovy-i386"] != "1" {
+		t.Errorf("ours: %v", got)
 	}
 }

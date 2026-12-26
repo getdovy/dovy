@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -10,9 +11,27 @@ import (
 const ghShow = `Package: gh
 Version: 2.106.0
 Architecture: amd64
+Depends: libc6 (>= 2.17),
+ git
 Filename: pool/main/g/gh/gh_2.106.0_amd64.deb
 Size: 15175598
 SHA256: d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
+Description: GitHub's CLI
+ Size: is not a field here
+Description-md5: 0123
+
+Package: gh
+Version: 2.105.0
+`
+
+// Its control file: what apt plans with, before the .deb is downloaded.
+const ghControl = `Package: gh
+Version: 2.106.0
+Architecture: amd64
+Depends: libc6 (>= 2.17),
+ git
+Description: GitHub's CLI
+ Size: is not a field here
 `
 
 const ghURIs = `'https://cli.github.com/packages/pool/main/g/gh/gh_2.106.0_amd64.deb' gh_2.106.0_amd64.deb 15175598 SHA256:d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346
@@ -24,7 +43,7 @@ func TestParseOffer(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := offer{Version: "2.106.0", URL: "https://cli.github.com/packages/pool/main/g/gh/gh_2.106.0_amd64.deb",
-		SHA256: "d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346", Size: 15175598}
+		SHA256: "d76d387b8fe7619b9b7bfdf40883fa2b38f6e80cf773a3f4b1fcd5e8070ab346", Size: 15175598, Control: ghControl}
 	if o != want {
 		t.Errorf("got %+v", o)
 	}
@@ -64,9 +83,24 @@ func TestParseOfferRefuses(t *testing.T) {
 }
 
 func TestDovyVersion(t *testing.T) {
-	tx := &txn{release: 13}
-	if v := tx.dovyVersion(&catalog.Recipe{}, offer{Version: "2.106.0"}); v != "2.106.0-1~dovy13" {
+	tx := &txn{release: 13, versions: map[string]string{}, src: newSources(t.TempDir(), t.TempDir())}
+	r, o := &catalog.Recipe{Name: "gh", Kind: catalog.VendorRepository, Repo: &catalog.Repository{Repack: true}}, offer{Version: "2.106.0", SHA256: "x", Size: 5}
+	if v := tx.dovyVersion(r, o); v != "2.106.0-1~dovy13" {
 		t.Errorf("got %s", v)
+	}
+	tx.accept(r, o)
+	if f := tx.src.of([]*catalog.Recipe{r}); tx.versions["gh"] != "2.106.0-1~dovy13" || len(f) != 1 || !f[0].signed || f[0].size != 5 {
+		t.Errorf("accepted: %v %+v", tx.versions, f)
+	}
+}
+
+// A run reads every repository once, in the same order each time.
+func TestRepositories(t *testing.T) {
+	a, b, gh := &catalog.Repository{Name: "a"}, &catalog.Repository{Name: "b"}, &catalog.Repository{Name: "gh", Repack: true}
+	rs := map[string]*catalog.Recipe{"docker": {Name: "docker", Repo: b}, "compose": {Name: "compose", Repo: b}, "chrome": {Name: "chrome", Repo: a}, "gh": {Name: "gh", Repo: gh}, "zram": {Name: "zram"}}
+	qs, users := repositories(rs, []string{"zram", "docker", "gh", "chrome", "compose", "docker", "gone"})
+	if len(qs) != 2 || qs[0] != a || qs[1] != b || strings.Join(users[b], " ") != "docker compose" {
+		t.Errorf("got %v %v", qs, users[b])
 	}
 }
 
@@ -103,5 +137,33 @@ func TestSearchRank(t *testing.T) {
 		if got := searchRank(row{name: c.name, description: c.desc}, "fonts"); got != c.want {
 			t.Errorf("%s: %d, want %d", c.name, got, c.want)
 		}
+	}
+}
+
+// A vendor that does not answer holds up its recipe and those that need it.
+func TestLeaveOut(t *testing.T) {
+	rs := []*catalog.Recipe{
+		{Name: "suite", Members: []string{"old", "new"}},
+		{Name: "chat"},
+		{Name: "new"},
+		{Name: "lib"},
+		{Name: "shared"},
+	}
+	rs[2].Depends = []string{"lib", "shared"}
+	by := map[string][]string{"new": {"suite"}, "lib": {"new"}, "shared": {"new", "chat"}}
+	left := map[string]string{"new": "no route to host"}
+	leaveOut(left, rs, by)
+	if want := map[string]string{"new": "no route to host", "suite": "needs new: no route to host", "lib": ""}; !reflect.DeepEqual(left, want) {
+		t.Errorf("got %v", left)
+	}
+	left = map[string]string{"lib": "404"}
+	leaveOut(left, rs, by)
+	if left["new"] != "needs lib: 404" || left["suite"] != "needs new: needs lib: 404" || len(left) != 3 {
+		t.Errorf("got %v", left)
+	}
+	left = map[string]string{"old": "404"} // installed: what is there satisfies
+	leaveOut(left, rs, by)
+	if len(left) != 1 {
+		t.Errorf("got %v", left)
 	}
 }
