@@ -15,6 +15,7 @@ import (
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/deb"
 	"github.com/getdovy/dovy/internal/repo"
+	"github.com/getdovy/dovy/internal/sandbox"
 )
 
 // pfetch matches dovy-catalog's recipes/pfetch/recipe.toml.
@@ -362,5 +363,15 @@ func TestLocalFiles(t *testing.T) {
 	os.Chtimes(filepath.Join(dir, "sub"), t0, t0.Add(time.Hour))
 	if _, files, stamp, _ := LocalFiles(r); len(files) != 2 || stamp != "20261120163000" {
 		t.Errorf("after removal: %v %q", files, stamp)
+	}
+}
+
+func TestSuite(t *testing.T) {
+	b := &sandbox.Box{Codename: "trixie"}
+	if got := suite(&catalog.Recipe{Kind: catalog.UpstreamBuild}, b); got != "" {
+		t.Errorf("stable: %q", got)
+	}
+	if got := suite(&catalog.Recipe{Kind: catalog.UpstreamBuild, Requires: []string{"components", "backports"}}, b); got != " -t trixie-backports" {
+		t.Errorf("backports: %q", got)
 	}
 }
