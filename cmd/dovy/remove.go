@@ -141,6 +141,19 @@ func unused(before, after []string, pkgs map[string]bool) []string {
 	return out
 }
 
+// leftUnused are the packages nothing needs once apt has done args.
+func leftUnused(opts, args []string) (map[string]bool, error) {
+	out, err := apt.Simulate(append(append([]string{}, apt.Unused...), opts...), args...)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]bool{}
+	for _, n := range apt.NoLongerRequired(out) {
+		m[n] = true
+	}
+	return m, nil
+}
+
 func (a *app) remove(names []string) int {
 	if contains(names, "dovy") {
 		a.errs.Refuse("dovy", "dovy does not remove itself", "use apt: sudo apt remove dovy")
@@ -267,14 +280,10 @@ func (a *app) remove(names []string) int {
 
 	// Backports packages that stay return to stable; those left unused go with
 	// the recipe.
-	out, err := apt.Simulate(append(append([]string{}, apt.Unused...), t.opts...), t.args(nil)...)
+	leaving, err := leftUnused(t.opts, t.args(nil))
 	if err != nil {
 		a.errs.Fail(err.Error(), "unchanged", "check that apt works: sudo apt-get check", "")
 		return exitFailed
-	}
-	leaving := map[string]bool{}
-	for _, n := range apt.NoLongerRequired(out) {
-		leaving[n] = true
 	}
 	var others []string // packages of backports recipes that stay
 	for r, p := range byRecipe {
@@ -282,17 +291,33 @@ func (a *app) remove(names []string) int {
 			others = append(others, rs[r].Packages...)
 		}
 	}
+	var pinned []string // together: one recipe's may need another's
 	for _, n := range names {
 		if r := rs[n]; r != nil && r.Backports {
-			t.leaveBackports(r.Packages, others, inst, leaving)
+			pinned = append(pinned, r.Packages...)
 		}
 	}
+	t.leaveBackports(pinned, others, inst, leaving)
 
 	if len(t.later) > 0 {
 		t.restoreI386(leaving)
 	}
 
 	t.leaving = leaving
+	if len(t.restored) > 0 { // what comes back may take them by a conflict instead
+		var gone []string
+		for _, n := range names {
+			gone = append(gone, byRecipe[n])
+		}
+		with, err := leftUnused(t.opts, append([]string{"remove"}, gone...))
+		if err != nil {
+			a.errs.Fail(err.Error(), "unchanged", "check that apt works: sudo apt-get check", "")
+			return exitFailed
+		}
+		for p := range with {
+			t.leaving[p] = true
+		}
+	}
 	t.keepFor = func(gone map[string]bool) []ui.Pair { return a.kept(names, rs, inst, gone) }
 	var notes []string
 	for _, n := range names {

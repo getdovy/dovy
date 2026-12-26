@@ -138,6 +138,43 @@ func TestExpectBothArchitectures(t *testing.T) {
 	}
 }
 
+// docker, then docker-ce: Debian's packages came with docker, so docker-ce's
+// removal must not bring them back; the user's own do.
+func TestNotWithTheOtherHalf(t *testing.T) {
+	got := notWith([]string{"docker.io auto", "runc auto", "docker-cli manual"}, map[string]bool{"docker.io": true, "docker-cli": true})
+	if strings.Join(got, ", ") != "runc auto, docker-cli manual" {
+		t.Errorf("got %q", got)
+	}
+}
+
+// Mesa from backports does not use libwayland-server0; stable's does.
+func TestUsedAgain(t *testing.T) {
+	out := "The following package was automatically installed and is no longer required:\n  libdisplay-info2\nUse 'apt autoremove' to remove it.\n" +
+		"Remv mesa-va-drivers [26.1.6-1~bpo13+1]\nInst libegl-mesa0 [26.1.6-1~bpo13+1] (25.0.7-2 Debian:13/stable [amd64])\n"
+	needed, still := usedAgain([]string{"libwayland-server0", "mesa-va-drivers", "libdisplay-info2"}, out)
+	if strings.Join(needed, " ") != "libwayland-server0" || strings.Join(still, " ") != "mesa-va-drivers libdisplay-info2" {
+		t.Errorf("needed %v, still unused %v", needed, still)
+	}
+}
+
+func TestUnmetBy(t *testing.T) {
+	reason := "apt-get -s: libegl-mesa0:i386: Depends: libwayland-server0:i386 (>= 1.15.0) but it is not installable"
+	unused := []string{"libwayland-server0", "libdisplay-info3"}
+	needed, still := unmetBy(unused, map[string]bool{"libegl-mesa0": true, "libegl-mesa0:i386": true}, reason)
+	if strings.Join(needed, " ") != "libwayland-server0 libwayland-server0:i386" || strings.Join(still, " ") != "libdisplay-info3" {
+		t.Errorf("needed %v, still unused %v", needed, still)
+	}
+	// Named a round later, with the other architecture planned; then no more.
+	down := map[string]bool{"libwayland-server0": true}
+	if needed, _ := unmetBy(unused[1:], down, reason); strings.Join(needed, " ") != "libwayland-server0:i386" {
+		t.Errorf("needed %v", needed)
+	}
+	down["libwayland-server0:i386"] = true
+	if needed, _ := unmetBy(unused[1:], down, reason); len(needed) > 0 {
+		t.Errorf("again: %v", needed)
+	}
+}
+
 // i386 packages come back only once it is known which others stay.
 func TestRestoreLater(t *testing.T) {
 	tx := &txn{removing: map[string]string{}, down: map[string]bool{}}
@@ -444,5 +481,15 @@ func TestAptLine(t *testing.T) {
 `
 	if b.String() != want || len(warnings) != 1 {
 		t.Errorf("%d warnings, got:\n%s", len(warnings), b.String())
+	}
+}
+
+// Kept in the journal too: a recovery applies them.
+func TestMarks(t *testing.T) {
+	tx := &txn{request: []string{"libgbm1=26.1-1~bpo13+1", "docker.io-", "vim=9", "runc"}, reinstall: map[string]bool{"dovy-zram": true, "kitty": true},
+		restored: map[string]string{"runc": "manual", "tini": "auto"}}
+	got := tx.marks(map[string]bool{"vim": true, "kitty": true})
+	if fmt.Sprint(got) != "map[auto:[libgbm1 dovy-zram tini] manual:[runc]]" {
+		t.Errorf("got %v", got)
 	}
 }
