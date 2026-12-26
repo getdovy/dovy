@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/getdovy/dovy/internal/apt"
+	"github.com/getdovy/dovy/internal/capability"
 	"github.com/getdovy/dovy/internal/catalog"
 	"github.com/getdovy/dovy/internal/fetch"
 	"github.com/getdovy/dovy/internal/ui"
@@ -102,6 +103,21 @@ func TestMerged(t *testing.T) {
 	}
 	if got := strings.Join(merged(provides, needs, nil), " "); got != "mesa-va-drivers mesa-vdpau-drivers:i386" {
 		t.Errorf("nothing installed: got %q", got)
+	}
+}
+
+func TestBackportsPackages(t *testing.T) {
+	rs := map[string]*catalog.Recipe{
+		"wayland-backports": {Name: "wayland-backports", Kind: catalog.Setup, Backports: true, Packages: []string{"libwayland-server0"}},
+		"sway":              {Name: "sway", Kind: catalog.UpstreamBuild, Requires: []string{"backports"}, Packages: []string{"swaybg"}},
+	}
+	var build []*catalog.Recipe
+	for _, n := range []string{"sway", "wayland-backports"} {
+		build = append(build, capability.Expand(rs[n], rs, "trixie"))
+	}
+	build = append(build, &catalog.Recipe{Name: "backports", Packages: []string{"x"}}) // a capability: not in the catalog
+	if got := strings.Join(backportsPackages(build, rs), " "); got != "libwayland-server0" {
+		t.Errorf("got %q", got)
 	}
 }
 
